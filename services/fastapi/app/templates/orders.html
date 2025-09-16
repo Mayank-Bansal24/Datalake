@@ -1,0 +1,195 @@
+{% extends "base.html" %}
+{% block title %}Orders — Datalake Ingestion{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>📦 Orders</h1>
+    <p>Create orders with line items from the product catalog</p>
+</div>
+
+<!-- Create Order Form -->
+<div class="card">
+    <h2>➕ New Order</h2>
+    <form method="POST" action="/orders" id="orderForm">
+        <div class="form-grid">
+            <div class="form-group">
+                <label for="customer_id">Customer</label>
+                <select id="customer_id" name="customer_id" required>
+                    <option value="">— Select a customer —</option>
+                    {% for c in customers %}
+                    <option value="{{ c.customer_id }}">{{ c.name }} ({{ c.email }})</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="status">Order Status</label>
+                <select id="status" name="status">
+                    <option value="pending">Pending</option>
+                    <option value="confirmed">Confirmed</option>
+                    <option value="shipped">Shipped</option>
+                    <option value="delivered">Delivered</option>
+                    <option value="cancelled">Cancelled</option>
+                </select>
+            </div>
+        </div>
+
+        <!-- Line Items Builder -->
+        <div class="form-group full-width" style="margin-top: 1.25rem;">
+            <label>Order Items</label>
+            <div class="items-builder" id="itemsBuilder">
+                <div id="itemRows">
+                    <!-- Item rows will be added here by JS -->
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="addItemRow()">+ Add Item</button>
+                <div class="items-total">
+                    <span>Order Total</span>
+                    <span id="orderTotal">$0.00</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Hidden field for serialized items JSON -->
+        <input type="hidden" name="items_json" id="itemsJsonField" value="[]">
+
+        <div class="form-actions">
+            <button type="submit" class="btn btn-primary">💾 Create Order</button>
+            <button type="reset" class="btn btn-secondary" onclick="resetItems()">🔄 Reset</button>
+        </div>
+    </form>
+</div>
+
+<!-- Order List -->
+<div class="card">
+    <h2>📋 Order Records ({{ orders|length }})</h2>
+
+    {% if error_message %}
+    <div class="empty-state">
+        <div class="icon">⚠️</div>
+        <p>{{ error_message }}</p>
+    </div>
+    {% elif orders|length == 0 %}
+    <div class="empty-state">
+        <div class="icon">📭</div>
+        <p>No orders yet. Create your first order above!</p>
+    </div>
+    {% else %}
+    <div class="table-wrapper">
+        <table>
+            <thead>
+                <tr>
+                    <th>Order ID</th>
+                    <th>Customer ID</th>
+                    <th>Status</th>
+                    <th>Total</th>
+                    <th>Items</th>
+                    <th>Created</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for o in orders %}
+                <tr>
+                    <td title="{{ o.order_id }}">{{ o.order_id[:8] }}…</td>
+                    <td title="{{ o.customer_id }}">{{ o.customer_id[:8] }}…</td>
+                    <td><span class="badge badge-{{ o.status }}">{{ o.status }}</span></td>
+                    <td>${{ "%.2f"|format(o.total_amount) }}</td>
+                    <td title='{{ o.items_json }}'>
+                        {% set items = o.items_json | default("[]") %}
+                        {% if items and items != "[]" %}
+                            {{ (items | length) }} chars
+                        {% else %}
+                            —
+                        {% endif %}
+                    </td>
+                    <td>{{ o.created_at[:19] }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    // Product catalog from the server
+    const PRODUCTS = {{ products | tojson }};
+
+    let itemCounter = 0;
+
+    function addItemRow() {
+        itemCounter++;
+        const container = document.getElementById('itemRows');
+        const row = document.createElement('div');
+        row.className = 'item-row';
+        row.id = `itemRow_${itemCounter}`;
+
+        let options = '<option value="">— Select product —</option>';
+        PRODUCTS.forEach(p => {
+            options += `<option value="${p.name}" data-price="${p.price}">${p.name} — $${p.price.toFixed(2)}</option>`;
+        });
+
+        row.innerHTML = `
+            <select onchange="updatePrice(${itemCounter})" id="prod_${itemCounter}">${options}</select>
+            <input type="number" id="qty_${itemCounter}" value="1" min="1" placeholder="Qty" onchange="recalculate()">
+            <span class="price-display" id="priceDisp_${itemCounter}">$0.00</span>
+            <button type="button" class="btn btn-danger btn-sm" onclick="removeItem(${itemCounter})">✕</button>
+        `;
+
+        container.appendChild(row);
+        recalculate();
+    }
+
+    function removeItem(id) {
+        const row = document.getElementById(`itemRow_${id}`);
+        if (row) row.remove();
+        recalculate();
+    }
+
+    function updatePrice(id) {
+        const select = document.getElementById(`prod_${id}`);
+        const option = select.options[select.selectedIndex];
+        const price = option.dataset.price || 0;
+        document.getElementById(`priceDisp_${id}`).textContent = `$${parseFloat(price).toFixed(2)}`;
+        recalculate();
+    }
+
+    function recalculate() {
+        let total = 0;
+        const items = [];
+        const rows = document.querySelectorAll('.item-row');
+
+        rows.forEach(row => {
+            const select = row.querySelector('select');
+            const qtyInput = row.querySelector('input[type="number"]');
+            if (!select || !qtyInput) return;
+
+            const option = select.options[select.selectedIndex];
+            const productName = select.value;
+            const price = parseFloat(option.dataset.price || 0);
+            const qty = parseInt(qtyInput.value || 0);
+
+            if (productName && qty > 0) {
+                total += price * qty;
+                items.push({
+                    product_name: productName,
+                    quantity: qty,
+                    unit_price: price
+                });
+            }
+        });
+
+        document.getElementById('orderTotal').textContent = `$${total.toFixed(2)}`;
+        document.getElementById('itemsJsonField').value = JSON.stringify(items);
+    }
+
+    function resetItems() {
+        document.getElementById('itemRows').innerHTML = '';
+        itemCounter = 0;
+        recalculate();
+    }
+
+    // Start with one item row
+    addItemRow();
+</script>
+{% endblock %}

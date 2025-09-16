@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Datalake Ingestion{% endblock %}</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+</head>
+<body>
+    <!-- Navigation -->
+    <nav class="navbar">
+        <div class="navbar-inner">
+            <a href="/" class="navbar-brand">
+                <span>🔷</span> Datalake Ingestion
+            </a>
+            <ul class="navbar-links">
+                <li><a href="/" class="{% if request.url.path == '/' %}active{% endif %}">🏠 Home</a></li>
+                <li><a href="/customers" class="{% if '/customers' in request.url.path %}active{% endif %}">👤 Customers</a></li>
+                <li><a href="/orders" class="{% if '/orders' in request.url.path %}active{% endif %}">📦 Orders</a></li>
+                <li><a href="/payments" class="{% if '/payments' in request.url.path %}active{% endif %}">💳 Payments</a></li>
+            </ul>
+        </div>
+    </nav>
+
+    <!-- Main content -->
+    <main class="container">
+        {% block content %}{% endblock %}
+    </main>
+
+    <!-- Toast notifications -->
+    {% if request.query_params.get('success') %}
+    <div class="toast toast-success" id="toast">✅ {{ request.query_params.get('success') }}</div>
+    {% endif %}
+    {% if request.query_params.get('error') %}
+    <div class="toast toast-error" id="toast">❌ {{ request.query_params.get('error') }}</div>
+    {% endif %}
+
+    <script>
+        // Auto-dismiss toast after 4 seconds
+        const toast = document.getElementById('toast');
+        if (toast) {
+            setTimeout(() => { toast.remove(); }, 4000);
+        }
+    </script>
+
+    {% block scripts %}{% endblock %}
+</body>
+</html>
