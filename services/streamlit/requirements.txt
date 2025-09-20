@@ -1,0 +1,6 @@
+streamlit==1.37.0
+requests==2.32.3
+pandas==2.2.2
+plotly==5.22.0
+pyiceberg[pyarrow,s3fs]==0.7.1
+pyarrow==17.0.0
