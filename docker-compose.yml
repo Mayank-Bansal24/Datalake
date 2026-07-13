@@ -1,176 +1,309 @@
-services:
-  # ============================================
-  # STORAGE LAYER
-  # ============================================
+version: '3.8'
 
-  postgres:
+services:
+
+  # ─── PostgreSQL: Loan Application DB (logical replication enabled) ───
+  postgres-app:
     image: postgres:16-alpine
-    container_name: datalake-postgres
+    container_name: postgres-app
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: ${APP_POSTGRES_DB}
+      POSTGRES_USER: ${APP_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${APP_POSTGRES_PASSWORD}
+    command: >
+      postgres
+      -c wal_level=logical
+      -c max_replication_slots=10
+      -c max_wal_senders=10
     volumes:
-      - pgdata:/var/lib/postgresql/data
-    networks:
-      - lakehouse
+      - pgapp_data:/var/lib/postgresql/data
+      - ./services/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U ${APP_POSTGRES_USER} -d ${APP_POSTGRES_DB}"]
+      interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - lakehouse
 
+  # ─── PostgreSQL: Nessie Catalog DB ───
+  postgres-nessie:
+    image: postgres:16-alpine
+    container_name: postgres-nessie
+    environment:
+      POSTGRES_DB: ${NESSIE_POSTGRES_DB}
+      POSTGRES_USER: ${NESSIE_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${NESSIE_POSTGRES_PASSWORD}
+    volumes:
+      - pgnessie_data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NESSIE_POSTGRES_USER} -d ${NESSIE_POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse
+
+  # ─── Kafka (KRaft mode — no Zookeeper) ───
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+    networks:
+      - lakehouse
+
+  # ─── Schema Registry ───
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.0
+    container_name: schema-registry
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - lakehouse
+
+  # ─── Kafka Connect (with Debezium PostgreSQL connector) ───
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.6.0
+    container_name: kafka-connect
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+      postgres-app:
+        condition: service_healthy
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:9092
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_REST_PORT: 8083
+      CONNECT_GROUP_ID: connect-cluster
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/connectors"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    networks:
+      - lakehouse
+
+  # ─── Connect Init (registers Debezium connector) ───
+  connect-init:
+    build:
+      context: ./services/connect
+      dockerfile: Dockerfile
+    container_name: connect-init
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+      postgres-app:
+        condition: service_healthy
+    environment:
+      KAFKA_CONNECT_URL: http://kafka-connect:8083
+      APP_POSTGRES_HOST: ${APP_POSTGRES_HOST}
+      APP_POSTGRES_PORT: ${APP_POSTGRES_PORT}
+      APP_POSTGRES_DB: ${APP_POSTGRES_DB}
+      APP_POSTGRES_USER: ${APP_POSTGRES_USER}
+      APP_POSTGRES_PASSWORD: ${APP_POSTGRES_PASSWORD}
+    restart: on-failure
+    networks:
+      - lakehouse
+
+  # ─── MinIO (Object Storage) ───
   minio:
     image: minio/minio:latest
-    container_name: datalake-minio
+    container_name: minio
+    command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
     ports:
       - "9000:9000"
       - "9001:9001"
-    volumes:
-      - minio_data:/data
-    networks:
-      - lakehouse
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - lakehouse
 
+  # ─── MinIO Init (creates warehouse bucket) ───
   minio-init:
     image: minio/mc:latest
-    container_name: datalake-minio-init
+    container_name: minio-init
     depends_on:
       minio:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
-      mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD};
-      mc mb myminio/${MINIO_BUCKET} --ignore-existing;
-      mc anonymous set public myminio/${MINIO_BUCKET};
-      echo 'Bucket ${MINIO_BUCKET} created successfully';
-      exit 0;
+        mc alias set myminio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD};
+        mc mb --ignore-existing myminio/${MINIO_BUCKET};
+        mc anonymous set public myminio/${MINIO_BUCKET};
+        echo 'MinIO bucket ready';
       "
     networks:
       - lakehouse
 
-  # ============================================
-  # CATALOG & VERSIONING
-  # ============================================
-
+  # ─── Nessie (Iceberg Catalog) ───
   nessie:
     image: ghcr.io/projectnessie/nessie:0.99.0
-    container_name: datalake-nessie
+    container_name: nessie
+    depends_on:
+      postgres-nessie:
+        condition: service_healthy
+    environment:
+      nessie.version.store.type: JDBC
+      quarkus.datasource.db-kind: postgresql
+      quarkus.datasource.username: ${NESSIE_POSTGRES_USER}
+      quarkus.datasource.password: ${NESSIE_POSTGRES_PASSWORD}
+      quarkus.datasource.jdbc.url: jdbc:postgresql://postgres-nessie:5432/${NESSIE_POSTGRES_DB}
     ports:
       - "19120:19120"
-    environment:
-      # Persistence with PostgreSQL
-      NESSIE_VERSION_STORE_TYPE: JDBC2
-      NESSIE_VERSION_STORE_PERSIST_JDBC_DATASOURCE: postgresql
-      QUARKUS_DATASOURCE_POSTGRESQL_JDBC_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
-      QUARKUS_DATASOURCE_POSTGRESQL_USERNAME: ${POSTGRES_USER}
-      QUARKUS_DATASOURCE_POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD}
-      # Catalog warehouse configuration
-      NESSIE_CATALOG_DEFAULT_WAREHOUSE: ${MINIO_BUCKET}
-      NESSIE_CATALOG_WAREHOUSES_WAREHOUSE_LOCATION: s3://${MINIO_BUCKET}/
-      # S3/MinIO connection for Nessie catalog service
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: http://minio:9000
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ACCESS_KEY: ${MINIO_ROOT_USER}
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_PATH_STYLE_ACCESS: "true"
-      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: ${AWS_REGION}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-    networks:
-      - lakehouse
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:19120/api/v2/config"]
-      interval: 5s
-      timeout: 5s
+      interval: 15s
+      timeout: 10s
       retries: 15
+    networks:
+      - lakehouse
 
-  # ============================================
-  # COMPUTE ENGINE
-  # ============================================
-
+  # ─── Spark Master ───
   spark-master:
     build:
       context: ./services/spark
       dockerfile: Dockerfile
-    container_name: datalake-spark-master
+    container_name: spark-master
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_HOST: spark-master
     ports:
       - "8080:8080"
       - "7077:7077"
-    environment:
-      SPARK_MODE: master
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
-    networks:
-      - lakehouse
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080"]
-      interval: 10s
-      timeout: 5s
+      interval: 15s
+      timeout: 10s
       retries: 10
+    networks:
+      - lakehouse
 
+  # ─── Spark Worker ───
   spark-worker:
     build:
       context: ./services/spark
       dockerfile: Dockerfile
-    container_name: datalake-spark-worker
+    container_name: spark-worker
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     depends_on:
       spark-master:
         condition: service_healthy
     environment:
       SPARK_MODE: worker
-      SPARK_MASTER_URL: ${SPARK_MASTER_URL}
       SPARK_WORKER_MEMORY: 2g
       SPARK_WORKER_CORES: 2
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
     networks:
       - lakehouse
 
-  # ETL Pipeline — runs Bronze → Silver → Gold on a loop
+  # ─── Kafka to Bronze (PySpark Structured Streaming — always-on) ───
+  kafka-to-bronze:
+    build:
+      context: ./services/spark
+      dockerfile: Dockerfile
+    container_name: kafka-to-bronze
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      nessie:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+      --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
+      --conf spark.sql.catalog.nessie.type=rest
+      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
+      --conf spark.sql.catalog.nessie.warehouse=warehouse
+      --conf spark.sql.catalog.nessie.s3.endpoint=http://minio:9000
+      --conf spark.sql.catalog.nessie.s3.access-key-id=${MINIO_ROOT_USER}
+      --conf spark.sql.catalog.nessie.s3.secret-access-key=${MINIO_ROOT_PASSWORD}
+      --conf spark.sql.catalog.nessie.s3.path-style-access=true
+      --conf spark.hadoop.fs.s3a.endpoint=http://minio:9000
+      --conf spark.hadoop.fs.s3a.access.key=${MINIO_ROOT_USER}
+      --conf spark.hadoop.fs.s3a.secret.key=${MINIO_ROOT_PASSWORD}
+      --conf spark.hadoop.fs.s3a.path.style.access=true
+      --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+      /opt/spark/jobs/kafka_to_bronze.py
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    restart: on-failure
+    networks:
+      - lakehouse
+
+  # ─── ETL Pipeline (Bronze → Silver → Gold, every 30s) ───
   etl-pipeline:
     build:
       context: ./services/spark
       dockerfile: Dockerfile
-    container_name: datalake-etl-pipeline
-    command: >
-      /opt/spark/bin/spark-submit
-        --master spark://spark-master:7077
-        --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
-        --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
-        --conf spark.sql.catalog.nessie.type=rest
-        --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
-        --conf spark.sql.catalog.nessie.warehouse=${MINIO_BUCKET}
-        --conf spark.sql.catalog.nessie.s3.endpoint=http://minio:9000
-        --conf spark.sql.catalog.nessie.s3.access-key-id=${AWS_ACCESS_KEY_ID}
-        --conf spark.sql.catalog.nessie.s3.secret-access-key=${AWS_SECRET_ACCESS_KEY}
-        --conf spark.sql.catalog.nessie.s3.path-style-access=true
-        --conf spark.sql.defaultCatalog=nessie
-        /opt/spark/jobs/run_pipeline.py
-    environment:
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
-      ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS}
-      NESSIE_URI: ${NESSIE_URI}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      MINIO_BUCKET: ${MINIO_BUCKET}
+    container_name: etl-pipeline
     depends_on:
       spark-master:
         condition: service_healthy
@@ -178,77 +311,81 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+      --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
+      --conf spark.sql.catalog.nessie.type=rest
+      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
+      --conf spark.sql.catalog.nessie.warehouse=warehouse
+      --conf spark.sql.catalog.nessie.s3.endpoint=http://minio:9000
+      --conf spark.sql.catalog.nessie.s3.access-key-id=${MINIO_ROOT_USER}
+      --conf spark.sql.catalog.nessie.s3.secret-access-key=${MINIO_ROOT_PASSWORD}
+      --conf spark.sql.catalog.nessie.s3.path-style-access=true
+      --conf spark.hadoop.fs.s3a.endpoint=http://minio:9000
+      --conf spark.hadoop.fs.s3a.access.key=${MINIO_ROOT_USER}
+      --conf spark.hadoop.fs.s3a.secret.key=${MINIO_ROOT_PASSWORD}
+      --conf spark.hadoop.fs.s3a.path.style.access=true
+      --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+      /opt/spark/jobs/run_pipeline.py
+    environment:
+      ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS}
     restart: on-failure
     networks:
       - lakehouse
 
-  # ============================================
-  # DATA INGESTION API
-  # ============================================
-
+  # ─── FastAPI (Loan Data Ingestion Forms) ───
   fastapi:
     build:
       context: ./services/fastapi
       dockerfile: Dockerfile
-    container_name: datalake-fastapi
+    container_name: fastapi
+    depends_on:
+      postgres-app:
+        condition: service_healthy
+    environment:
+      APP_POSTGRES_HOST: ${APP_POSTGRES_HOST}
+      APP_POSTGRES_PORT: ${APP_POSTGRES_PORT}
+      APP_POSTGRES_DB: ${APP_POSTGRES_DB}
+      APP_POSTGRES_USER: ${APP_POSTGRES_USER}
+      APP_POSTGRES_PASSWORD: ${APP_POSTGRES_PASSWORD}
     ports:
       - "8000:8000"
-    environment:
-      NESSIE_URI: ${NESSIE_URI}
-      NESSIE_API_URI: ${NESSIE_API_URI}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-      MINIO_BUCKET: ${MINIO_BUCKET}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
-    depends_on:
-      nessie:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
-    networks:
-      - lakehouse
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
+      interval: 15s
       timeout: 5s
       retries: 10
+    networks:
+      - lakehouse
 
-  # ============================================
-  # DASHBOARD
-  # ============================================
-
+  # ─── Streamlit (Analytics Dashboard) ───
   streamlit:
     build:
       context: ./services/streamlit
       dockerfile: Dockerfile
-    container_name: datalake-streamlit
-    ports:
-      - "8501:8501"
-    environment:
-      FASTAPI_URL: http://fastapi:8000
-      NESSIE_URI: ${NESSIE_URI}
-      NESSIE_API_URI: ${NESSIE_API_URI}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-      MINIO_BUCKET: ${MINIO_BUCKET}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
+    container_name: streamlit
     depends_on:
       fastapi:
         condition: service_healthy
+    environment:
+      FASTAPI_URL: ${FASTAPI_URL}
+      NESSIE_URI: ${NESSIE_URI}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION}
+    ports:
+      - "8501:8501"
     networks:
       - lakehouse
 
 volumes:
-  pgdata:
-    driver: local
+  pgapp_data:
+  pgnessie_data:
+  kafka_data:
   minio_data:
-    driver: local
 
 networks:
   lakehouse:

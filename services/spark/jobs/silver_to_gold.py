@@ -1,211 +1,201 @@
 """
-silver_to_gold.py — Aggregate Silver data into Gold analytics tables.
+silver_to_gold.py — Spark batch job: Silver → Gold (loan analytics aggregations).
 
-Aggregations produced:
-  • gold.revenue_daily          — daily revenue, order count, avg order value
-  • gold.customer_lifetime_value — per-customer spend totals and averages
-  • gold.order_status_summary   — counts and totals grouped by status
-  • gold.payment_analytics      — payment method totals and success rate
-  • gold.daily_customer_orders  — daily new-customer count, orders, revenue
+Reads from Silver, runs business-level aggregations, overwrites Gold tables.
 """
 
 import logging
 
-from pyspark.sql import SparkSession, DataFrame
+from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-)
 logger = logging.getLogger("silver_to_gold")
 
 
-# ---------------------------------------------------------------------------
-# Individual aggregations
-# ---------------------------------------------------------------------------
-
-
-def aggregate_revenue_daily(spark: SparkSession) -> int:
-    """Daily revenue metrics from silver.orders → gold.revenue_daily."""
-    logger.info("── Revenue Daily ──")
-
-    orders: DataFrame = spark.table("silver.orders")
-    if orders.head(1) is None or orders.count() == 0:
-        logger.info("   ⏭  silver.orders is empty — skipping revenue_daily")
-        return 0
-
-    result = (
-        orders.withColumn("date", F.to_date("created_at"))
-        .groupBy("date")
-        .agg(
-            F.sum("total_amount").alias("total_revenue"),
-            F.count("order_id").alias("order_count"),
-            F.avg("total_amount").alias("avg_order_value"),
-        )
-        .orderBy("date")
-    )
-
-    row_count: int = result.count()
-    result.writeTo("gold.revenue_daily").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to gold.revenue_daily", row_count)
-    return row_count
-
-
-def aggregate_customer_lifetime_value(spark: SparkSession) -> int:
-    """Per-customer spend metrics → gold.customer_lifetime_value."""
-    logger.info("── Customer Lifetime Value ──")
-
-    orders: DataFrame = spark.table("silver.orders")
-    if orders.head(1) is None or orders.count() == 0:
-        logger.info("   ⏭  silver.orders is empty — skipping customer_lifetime_value")
-        return 0
-
-    result = (
-        orders.groupBy("customer_id", "customer_name")
-        .agg(
-            F.count("order_id").alias("total_orders"),
-            F.sum("total_amount").alias("total_spent"),
-            F.avg("total_amount").alias("avg_order_value"),
-            F.min(F.to_date("created_at")).alias("first_order_date"),
-            F.max(F.to_date("created_at")).alias("last_order_date"),
-        )
-        .orderBy(F.col("total_spent").desc())
-    )
-
-    row_count: int = result.count()
-    result.writeTo("gold.customer_lifetime_value").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to gold.customer_lifetime_value", row_count)
-    return row_count
-
-
-def aggregate_order_status_summary(spark: SparkSession) -> int:
-    """Order counts and revenue grouped by status → gold.order_status_summary."""
-    logger.info("── Order Status Summary ──")
-
-    orders: DataFrame = spark.table("silver.orders")
-    if orders.head(1) is None or orders.count() == 0:
-        logger.info("   ⏭  silver.orders is empty — skipping order_status_summary")
-        return 0
-
-    result = orders.groupBy("status").agg(
-        F.count("order_id").alias("order_count"),
-        F.sum("total_amount").alias("total_revenue"),
-    )
-
-    row_count: int = result.count()
-    result.writeTo("gold.order_status_summary").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to gold.order_status_summary", row_count)
-    return row_count
-
-
-def aggregate_payment_analytics(spark: SparkSession) -> int:
-    """Payment method metrics and success rate → gold.payment_analytics."""
-    logger.info("── Payment Analytics ──")
-
-    payments: DataFrame = spark.table("silver.payments")
-    if payments.head(1) is None or payments.count() == 0:
-        logger.info("   ⏭  silver.payments is empty — skipping payment_analytics")
-        return 0
-
-    result = payments.groupBy("payment_method").agg(
-        F.count("payment_id").alias("total_payments"),
-        F.sum("amount").alias("total_amount"),
-        # Success rate = fraction of payments where status is "completed" or "success"
-        F.avg(
-            F.when(
-                F.col("status").isin("completed", "success", "paid"), F.lit(1.0)
-            ).otherwise(F.lit(0.0))
-        ).alias("success_rate"),
-    )
-
-    row_count: int = result.count()
-    result.writeTo("gold.payment_analytics").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to gold.payment_analytics", row_count)
-    return row_count
-
-
-def aggregate_daily_customer_orders(spark: SparkSession) -> int:
-    """Daily new-customer count, order count, revenue → gold.daily_customer_orders."""
-    logger.info("── Daily Customer Orders ──")
-
-    orders: DataFrame = spark.table("silver.orders")
-    customers: DataFrame = spark.table("silver.customers")
-
-    if orders.head(1) is None or orders.count() == 0:
-        logger.info("   ⏭  silver.orders is empty — skipping daily_customer_orders")
-        return 0
-
-    # Daily order metrics
-    daily_orders = (
-        orders.withColumn("date", F.to_date("created_at"))
-        .groupBy("date")
-        .agg(
-            F.count("order_id").alias("total_orders"),
-            F.sum("total_amount").alias("total_revenue"),
-        )
-    )
-
-    # Daily new customers (based on customer created_at)
-    if customers.head(1) is not None and customers.count() > 0:
-        daily_new_customers = (
-            customers.withColumn("date", F.to_date("created_at"))
-            .groupBy("date")
-            .agg(F.countDistinct("customer_id").alias("new_customers"))
-        )
-    else:
-        # No customer data — synthesise an empty frame with matching schema
-        daily_new_customers = spark.createDataFrame(
-            [], "date DATE, new_customers LONG"
-        )
-
-    # Full outer join so we capture days with only new customers or only orders
-    result = (
-        daily_orders.join(daily_new_customers, on="date", how="full_outer")
-        .withColumn("new_customers", F.coalesce(F.col("new_customers"), F.lit(0)))
-        .withColumn("total_orders", F.coalesce(F.col("total_orders"), F.lit(0)))
-        .withColumn("total_revenue", F.coalesce(F.col("total_revenue"), F.lit(0.0)))
-        .select("date", "new_customers", "total_orders", "total_revenue")
-        .orderBy("date")
-    )
-
-    row_count: int = result.count()
-    result.writeTo("gold.daily_customer_orders").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to gold.daily_customer_orders", row_count)
-    return row_count
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
-def run_silver_to_gold(spark: SparkSession) -> dict[str, int]:
-    """Execute all Silver → Gold aggregations.
-
-    Returns:
-        Dict mapping table name → row count written.
-    """
-    logger.info("═══ Starting Silver → Gold ETL ═══")
-
-    counts: dict[str, int] = {}
-    counts["gold.revenue_daily"] = aggregate_revenue_daily(spark)
-    counts["gold.customer_lifetime_value"] = aggregate_customer_lifetime_value(spark)
-    counts["gold.order_status_summary"] = aggregate_order_status_summary(spark)
-    counts["gold.payment_analytics"] = aggregate_payment_analytics(spark)
-    counts["gold.daily_customer_orders"] = aggregate_daily_customer_orders(spark)
-
-    logger.info("═══ Silver → Gold complete ═══")
-    return counts
-
-
-# ---------------------------------------------------------------------------
-# Standalone entry-point
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    spark = SparkSession.builder.appName("silver_to_gold").getOrCreate()
+def agg_portfolio_summary(spark: SparkSession) -> None:
     try:
-        run_silver_to_gold(spark)
-    finally:
-        spark.stop()
+        df = spark.table("nessie.silver.loan_accounts")
+        if df.count() == 0:
+            logger.info("silver.loan_accounts empty — skipping portfolio_summary")
+            return
+        result = df.agg(
+            F.count("*").alias("total_loans"),
+            F.sum(F.when(F.col("status") == "active", 1).otherwise(0)).alias("active_loans"),
+            F.sum(F.when(F.col("status") == "closed", 1).otherwise(0)).alias("closed_loans"),
+            F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("defaulted_loans"),
+            F.sum("principal_amount").alias("total_principal"),
+            F.sum("outstanding_balance").alias("total_outstanding"),
+            F.sum("total_paid").alias("total_collected"),
+            F.avg("interest_rate").alias("avg_interest_rate"),
+            F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("npa_count"),
+            F.sum(F.when(F.col("status") == "defaulted", F.col("outstanding_balance")).otherwise(0)).alias("npa_amount"),
+        ).withColumn("snapshot_date", F.current_date())
+        result.writeTo("nessie.gold.portfolio_summary").createOrReplace()
+        logger.info("gold.portfolio_summary: 1 row")
+    except Exception as e:
+        logger.error("portfolio_summary failed: %s", e)
+
+
+def agg_branch_performance(spark: SparkSession) -> None:
+    try:
+        apps = spark.table("nessie.silver.loan_applications")
+        accts = spark.table("nessie.silver.loan_accounts")
+        if apps.count() == 0:
+            logger.info("silver.loan_applications empty — skipping branch_performance")
+            return
+
+        app_agg = apps.groupBy("branch_id", "branch_name").agg(
+            F.count("*").alias("total_applications"),
+            F.sum(F.when(F.col("status").isin("approved", "disbursed", "active", "closed", "defaulted"), 1).otherwise(0)).alias("approved_count"),
+            F.sum(F.when(F.col("status") == "rejected", 1).otherwise(0)).alias("rejected_count"),
+        )
+
+        acct_agg = accts.groupBy(F.col("branch_id").alias("a_branch_id")).agg(
+            F.sum(F.when(F.col("status") == "active", 1).otherwise(0)).alias("active_loans"),
+            F.sum("principal_amount").alias("total_disbursed"),
+            F.sum("outstanding_balance").alias("outstanding_balance"),
+            F.sum("total_paid").alias("total_paid"),
+            F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("npa_count"),
+        )
+
+        result = (
+            app_agg
+            .join(acct_agg, F.col("branch_id") == F.col("a_branch_id"), "left")
+            .drop("a_branch_id")
+            .withColumn(
+                "collection_efficiency",
+                F.when(
+                    (F.col("total_paid") + F.col("outstanding_balance")) > 0,
+                    F.round(F.col("total_paid") / (F.col("total_paid") + F.col("outstanding_balance")) * 100, 2)
+                ).otherwise(F.lit(0.0))
+            )
+            .fillna(0)
+        )
+
+        # Get city/region from silver.branches
+        branches = spark.table("nessie.silver.branches").select("branch_id", "city", "region")
+        result = result.join(branches, "branch_id", "left")
+        result.writeTo("nessie.gold.branch_performance").createOrReplace()
+        logger.info("gold.branch_performance: %d rows", result.count())
+    except Exception as e:
+        logger.error("branch_performance failed: %s", e)
+
+
+def agg_application_funnel(spark: SparkSession) -> None:
+    try:
+        df = spark.table("nessie.silver.loan_applications")
+        if df.count() == 0:
+            logger.info("silver.loan_applications empty — skipping application_funnel")
+            return
+        result = df.groupBy("loan_type").agg(
+            F.count("*").alias("applied_count"),
+            F.sum(F.when(F.col("status") == "under_review", 1).otherwise(0)).alias("under_review_count"),
+            F.sum(F.when(F.col("status") == "approved", 1).otherwise(0)).alias("approved_count"),
+            F.sum(F.when(F.col("status") == "rejected", 1).otherwise(0)).alias("rejected_count"),
+            F.sum(F.when(F.col("status") == "disbursed", 1).otherwise(0)).alias("disbursed_count"),
+            F.sum(F.when(F.col("status") == "active", 1).otherwise(0)).alias("active_count"),
+            F.sum(F.when(F.col("status") == "closed", 1).otherwise(0)).alias("closed_count"),
+            F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("defaulted_count"),
+        ).withColumn(
+            "approval_rate",
+            F.round(F.col("approved_count") / F.col("applied_count") * 100, 2)
+        ).withColumn(
+            "disbursement_rate",
+            F.round((F.col("disbursed_count") + F.col("active_count") + F.col("closed_count")) / F.col("applied_count") * 100, 2)
+        )
+        result.writeTo("nessie.gold.application_funnel").createOrReplace()
+        logger.info("gold.application_funnel: %d rows", result.count())
+    except Exception as e:
+        logger.error("application_funnel failed: %s", e)
+
+
+def agg_repayment_health(spark: SparkSession) -> None:
+    try:
+        df = spark.table("nessie.silver.emi_repayments")
+        if df.count() == 0:
+            logger.info("silver.emi_repayments empty — skipping repayment_health")
+            return
+        result = df.groupBy("loan_type").agg(
+            F.count("*").alias("total_emis"),
+            F.sum(F.when(F.col("status") == "on_time", 1).otherwise(0)).alias("on_time_count"),
+            F.sum(F.when(F.col("status") == "late", 1).otherwise(0)).alias("late_count"),
+            F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("defaulted_count"),
+            F.sum(F.when(F.col("status") == "prepaid", 1).otherwise(0)).alias("prepaid_count"),
+            F.sum(F.coalesce("penalty_amount", F.lit(0))).alias("total_penalty"),
+            F.avg(F.coalesce("days_overdue", F.lit(0))).alias("avg_days_overdue"),
+        ).withColumn(
+            "on_time_rate", F.round(F.col("on_time_count") / F.col("total_emis") * 100, 2)
+        ).withColumn(
+            "default_rate", F.round(F.col("defaulted_count") / F.col("total_emis") * 100, 2)
+        )
+        result.writeTo("nessie.gold.repayment_health").createOrReplace()
+        logger.info("gold.repayment_health: %d rows", result.count())
+    except Exception as e:
+        logger.error("repayment_health failed: %s", e)
+
+
+def agg_customer_credit_profile(spark: SparkSession) -> None:
+    try:
+        customers = spark.table("nessie.silver.customers")
+        accounts = spark.table("nessie.silver.loan_accounts")
+        if customers.count() == 0:
+            logger.info("silver.customers empty — skipping customer_credit_profile")
+            return
+
+        c_with_band = customers.withColumn(
+            "credit_band",
+            F.when(F.col("credit_score") < 580, "Poor")
+            .when(F.col("credit_score") < 670, "Fair")
+            .when(F.col("credit_score") < 740, "Good")
+            .when(F.col("credit_score") < 800, "Very Good")
+            .otherwise("Excellent")
+        )
+
+        acct_agg = accounts.groupBy(F.col("customer_id").alias("a_cid")).agg(
+            F.sum("principal_amount").alias("total_loan_amount"),
+            F.max(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("has_default"),
+        )
+
+        joined = c_with_band.join(acct_agg, F.col("customer_id") == F.col("a_cid"), "left").drop("a_cid")
+
+        result = joined.groupBy("credit_band").agg(
+            F.count("*").alias("customer_count"),
+            F.avg("annual_income").alias("avg_income"),
+            F.sum(F.coalesce("total_loan_amount", F.lit(0))).alias("total_loan_amount"),
+            F.avg(F.coalesce("total_loan_amount", F.lit(0))).alias("avg_loan_amount"),
+            F.round(F.avg(F.coalesce(F.col("has_default").cast("double"), F.lit(0))) * 100, 2).alias("default_rate"),
+        )
+        result.writeTo("nessie.gold.customer_credit_profile").createOrReplace()
+        logger.info("gold.customer_credit_profile: %d rows", result.count())
+    except Exception as e:
+        logger.error("customer_credit_profile failed: %s", e)
+
+
+def agg_monthly_disbursements(spark: SparkSession) -> None:
+    try:
+        df = spark.table("nessie.silver.loan_accounts")
+        if df.count() == 0:
+            logger.info("silver.loan_accounts empty — skipping monthly_disbursements")
+            return
+        result = df.withColumn(
+            "month", F.date_format("disbursed_at", "yyyy-MM")
+        ).groupBy("month", "loan_type").agg(
+            F.count("*").alias("disbursement_count"),
+            F.sum("principal_amount").alias("total_amount"),
+            F.avg("principal_amount").alias("avg_amount"),
+        ).orderBy("month", "loan_type")
+        result.writeTo("nessie.gold.monthly_disbursements").createOrReplace()
+        logger.info("gold.monthly_disbursements: %d rows", result.count())
+    except Exception as e:
+        logger.error("monthly_disbursements failed: %s", e)
+
+
+def run(spark: SparkSession) -> None:
+    logger.info("--- Silver → Gold ---")
+    agg_portfolio_summary(spark)
+    agg_branch_performance(spark)
+    agg_application_funnel(spark)
+    agg_repayment_health(spark)
+    agg_customer_credit_profile(spark)
+    agg_monthly_disbursements(spark)
+    logger.info("--- Silver → Gold complete ---")

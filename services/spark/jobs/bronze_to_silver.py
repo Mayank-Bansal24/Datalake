@@ -1,13 +1,8 @@
 """
-bronze_to_silver.py — Transform raw Bronze data into cleaned Silver tables.
+bronze_to_silver.py — Spark batch job: Bronze CDC events → Silver (cleaned & enriched).
 
-Transformations performed:
-  • Customers: deduplicate by customer_id (keep latest), validate email,
-    coalesce nulls with sensible defaults.
-  • Orders: enrich with customer name/email from silver.customers,
-    validate status values, pass through items_json.
-  • Payments: enrich with order details from silver.orders,
-    validate amounts > 0, normalise payment_method to lowercase.
+Reads raw CDC events from Bronze, deduplicates to latest state per entity,
+casts to proper types, enriches with joins, and overwrites Silver tables.
 """
 
 import logging
@@ -16,223 +11,214 @@ from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-)
 logger = logging.getLogger("bronze_to_silver")
 
-# Valid order statuses — anything outside this set is tagged as "unknown"
-VALID_ORDER_STATUSES: set[str] = {
-    "pending",
-    "confirmed",
-    "processing",
-    "shipped",
-    "delivered",
-    "cancelled",
-    "refunded",
-}
 
-
-# ---------------------------------------------------------------------------
-# Individual transformations
-# ---------------------------------------------------------------------------
-
-
-def transform_customers(spark: SparkSession) -> int:
-    """Deduplicate and clean raw customers → silver.customers.
-
-    Returns:
-        Number of rows written, or 0 if the source table is empty.
-    """
-    logger.info("── Customers: Bronze → Silver ──")
-
-    raw: DataFrame = spark.table("bronze.raw_customers")
-    if raw.head(1) is None or raw.count() == 0:
-        logger.info("   ⏭  bronze.raw_customers is empty — skipping")
-        return 0
-
-    # Deduplicate: keep the row with the latest created_at per customer_id
-    window = Window.partitionBy("customer_id").orderBy(F.col("created_at").desc())
-    deduped = (
-        raw.withColumn("_row_num", F.row_number().over(window))
-        .filter(F.col("_row_num") == 1)
-        .drop("_row_num")
+def deduplicate(df: DataFrame, id_col: str) -> DataFrame:
+    """Keep the latest CDC record per entity ID based on _ts_ms."""
+    w = Window.partitionBy(id_col).orderBy(F.desc("_ts_ms"))
+    return (
+        df.filter(F.col("_op").isin("c", "u", "r"))
+        .withColumn("_rn", F.row_number().over(w))
+        .filter(F.col("_rn") == 1)
+        .drop("_rn", "_op", "_ts_ms", "_kafka_topic", "_ingested_at")
     )
 
-    # Validate email with a basic regex pattern
-    email_regex = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
-    cleaned = deduped.withColumn(
-        "email",
-        F.when(F.col("email").rlike(email_regex), F.col("email")).otherwise(None),
+
+def transform_branches(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_branches")
+    if df.count() == 0:
+        logger.info("bronze.cdc_branches is empty — skipping")
+        return
+    result = (
+        deduplicate(df, "branch_id")
+        .withColumn("is_active", F.col("is_active").cast("boolean"))
+        .withColumn("created_at", F.to_timestamp("created_at"))
+        .withColumn("updated_at", F.to_timestamp("updated_at"))
+        .select("branch_id", "branch_name", "city", "region", "ifsc_code",
+                "address", "phone", "is_active", "created_at", "updated_at")
     )
+    result.writeTo("nessie.silver.branches").createOrReplace()
+    logger.info("silver.branches: %d rows", result.count())
 
-    # Coalesce nulls with defaults
-    cleaned = (
-        cleaned.withColumn("name", F.coalesce(F.col("name"), F.lit("Unknown")))
-        .withColumn("phone", F.coalesce(F.col("phone"), F.lit("")))
-        .withColumn("address", F.coalesce(F.col("address"), F.lit("")))
+
+def transform_loan_officers(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_loan_officers")
+    if df.count() == 0:
+        logger.info("bronze.cdc_loan_officers is empty — skipping")
+        return
+    branches = spark.table("nessie.silver.branches").select(
+        F.col("branch_id").alias("b_id"),
+        F.col("branch_name")
     )
-
-    row_count: int = cleaned.count()
-    cleaned.writeTo("silver.customers").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to silver.customers", row_count)
-    return row_count
-
-
-def transform_orders(spark: SparkSession) -> int:
-    """Enrich and validate raw orders → silver.orders.
-
-    Returns:
-        Number of rows written, or 0 if the source table is empty.
-    """
-    logger.info("── Orders: Bronze → Silver ──")
-
-    raw: DataFrame = spark.table("bronze.raw_orders")
-    if raw.head(1) is None or raw.count() == 0:
-        logger.info("   ⏭  bronze.raw_orders is empty — skipping")
-        return 0
-
-    customers: DataFrame = spark.table("silver.customers").select(
-        F.col("customer_id"),
-        F.col("name").alias("customer_name"),
-        F.col("email").alias("customer_email"),
+    result = (
+        deduplicate(df, "officer_id")
+        .withColumn("is_active", F.col("is_active").cast("boolean"))
+        .withColumn("joined_at", F.to_date("joined_at"))
+        .withColumn("created_at", F.to_timestamp("created_at"))
+        .join(branches, F.col("branch_id") == F.col("b_id"), "left")
+        .drop("b_id")
+        .select("officer_id", "employee_id", "full_name", "email",
+                "designation", "branch_id", "branch_name", "is_active",
+                "joined_at", "created_at")
     )
+    result.writeTo("nessie.silver.loan_officers").createOrReplace()
+    logger.info("silver.loan_officers: %d rows", result.count())
 
-    # Left-join so we keep orders even when the customer record is missing
-    enriched = raw.join(customers, on="customer_id", how="left")
 
-    # Fill missing customer info
-    enriched = enriched.withColumn(
-        "customer_name", F.coalesce(F.col("customer_name"), F.lit("Unknown"))
-    ).withColumn(
-        "customer_email", F.coalesce(F.col("customer_email"), F.lit(""))
+def transform_customers(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_customers")
+    if df.count() == 0:
+        logger.info("bronze.cdc_customers is empty — skipping")
+        return
+    branches = spark.table("nessie.silver.branches").select(
+        F.col("branch_id").alias("b_id"),
+        F.col("branch_name")
     )
-
-    # Validate / normalise status
-    enriched = enriched.withColumn("status", F.lower(F.col("status")))
-    valid_statuses_col = F.array(*[F.lit(s) for s in VALID_ORDER_STATUSES])
-    enriched = enriched.withColumn(
-        "status",
-        F.when(
-            F.array_contains(valid_statuses_col, F.col("status")),
-            F.col("status"),
-        ).otherwise(F.lit("unknown")),
+    result = (
+        deduplicate(df, "customer_id")
+        .withColumn("date_of_birth", F.to_date("date_of_birth"))
+        .withColumn("annual_income", F.col("annual_income").cast("double"))
+        .withColumn("credit_score", F.col("credit_score").cast("int"))
+        .withColumn("created_at", F.to_timestamp("created_at"))
+        .withColumn("age", (F.datediff(F.current_date(), F.to_date("date_of_birth")) / 365).cast("int"))
+        .join(branches, F.col("branch_id") == F.col("b_id"), "left")
+        .drop("b_id")
+        .select("customer_id", "customer_code", "full_name", "date_of_birth",
+                "gender", "pan_number", "email", "phone", "city", "state",
+                "annual_income", "credit_score", "kyc_status",
+                "branch_id", "branch_name", "age", "created_at")
     )
+    result.writeTo("nessie.silver.customers").createOrReplace()
+    logger.info("silver.customers: %d rows", result.count())
 
-    # Select final columns in schema order
-    result = enriched.select(
-        "order_id",
-        "customer_id",
-        "customer_name",
-        "customer_email",
-        "status",
-        "total_amount",
-        "items_json",
-        "created_at",
+
+def transform_loan_applications(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_loan_applications")
+    if df.count() == 0:
+        logger.info("bronze.cdc_loan_applications is empty — skipping")
+        return
+    customers = spark.table("nessie.silver.customers").select(
+        F.col("customer_id").alias("c_id"), F.col("full_name").alias("customer_name")
     )
-
-    row_count: int = result.count()
-    result.writeTo("silver.orders").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to silver.orders", row_count)
-    return row_count
-
-
-def transform_payments(spark: SparkSession) -> int:
-    """Enrich and validate raw payments → silver.payments.
-
-    Returns:
-        Number of rows written, or 0 if the source table is empty.
-    """
-    logger.info("── Payments: Bronze → Silver ──")
-
-    raw: DataFrame = spark.table("bronze.raw_payments")
-    if raw.head(1) is None or raw.count() == 0:
-        logger.info("   ⏭  bronze.raw_payments is empty — skipping")
-        return 0
-
-    orders: DataFrame = spark.table("silver.orders").select(
-        F.col("order_id"),
-        F.col("customer_id"),
-        F.col("status").alias("order_status"),
-        F.col("total_amount").alias("order_amount"),
+    officers = spark.table("nessie.silver.loan_officers").select(
+        F.col("officer_id").alias("o_id"), F.col("full_name").alias("officer_name")
     )
-
-    # Left-join with orders for enrichment
-    enriched = raw.join(orders, on="order_id", how="left")
-
-    # Fill missing order info
-    enriched = (
-        enriched.withColumn(
-            "customer_id", F.coalesce(F.col("customer_id"), F.lit(""))
-        )
-        .withColumn(
-            "order_status", F.coalesce(F.col("order_status"), F.lit("unknown"))
-        )
-        .withColumn(
-            "order_amount", F.coalesce(F.col("order_amount"), F.lit(0.0))
-        )
+    branches = spark.table("nessie.silver.branches").select(
+        F.col("branch_id").alias("b_id"), F.col("branch_name")
     )
-
-    # Validate: keep only positive amounts
-    enriched = enriched.filter(F.col("amount") > 0)
-
-    # Normalise payment_method to lowercase
-    enriched = enriched.withColumn(
-        "payment_method", F.lower(F.col("payment_method"))
+    result = (
+        deduplicate(df, "application_id")
+        .withColumn("amount_requested", F.col("amount_requested").cast("double"))
+        .withColumn("tenure_months", F.col("tenure_months").cast("int"))
+        .withColumn("applied_at", F.to_timestamp("applied_at"))
+        .withColumn("decision_at", F.to_timestamp("decision_at"))
+        .join(customers, F.col("customer_id") == F.col("c_id"), "left")
+        .join(officers, F.col("officer_id") == F.col("o_id"), "left")
+        .join(branches, F.col("branch_id") == F.col("b_id"), "left")
+        .drop("c_id", "o_id", "b_id")
+        .select("application_id", "application_number", "customer_id",
+                "customer_name", "officer_id", "officer_name",
+                "branch_id", "branch_name", "loan_type", "amount_requested",
+                "tenure_months", "purpose", "status", "applied_at",
+                "decision_at", "rejection_reason")
     )
+    result.writeTo("nessie.silver.loan_applications").createOrReplace()
+    logger.info("silver.loan_applications: %d rows", result.count())
 
-    # Normalise status to lowercase
-    enriched = enriched.withColumn("status", F.lower(F.col("status")))
 
-    # Select final columns in schema order
-    result = enriched.select(
-        "payment_id",
-        "order_id",
-        "customer_id",
-        "order_status",
-        "order_amount",
-        "amount",
-        "payment_method",
-        "status",
-        "created_at",
+def transform_loan_accounts(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_loan_accounts")
+    if df.count() == 0:
+        logger.info("bronze.cdc_loan_accounts is empty — skipping")
+        return
+    customers = spark.table("nessie.silver.customers").select(
+        F.col("customer_id").alias("c_id"), F.col("full_name").alias("customer_name")
     )
-
-    row_count: int = result.count()
-    result.writeTo("silver.payments").overwritePartitions()
-    logger.info("   ✓ Wrote %d rows to silver.payments", row_count)
-    return row_count
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
-def run_bronze_to_silver(spark: SparkSession) -> dict[str, int]:
-    """Execute all Bronze → Silver transformations.
-
-    Returns:
-        Dict mapping table name → row count written.
-    """
-    logger.info("═══ Starting Bronze → Silver ETL ═══")
-
-    counts: dict[str, int] = {}
-    counts["silver.customers"] = transform_customers(spark)
-    counts["silver.orders"] = transform_orders(spark)
-    counts["silver.payments"] = transform_payments(spark)
-
-    logger.info("═══ Bronze → Silver complete ═══")
-    return counts
+    branches = spark.table("nessie.silver.branches").select(
+        F.col("branch_id").alias("b_id"), F.col("branch_name")
+    )
+    result = (
+        deduplicate(df, "account_id")
+        .withColumn("principal_amount", F.col("principal_amount").cast("double"))
+        .withColumn("interest_rate", F.col("interest_rate").cast("double"))
+        .withColumn("tenure_months", F.col("tenure_months").cast("int"))
+        .withColumn("emi_amount", F.col("emi_amount").cast("double"))
+        .withColumn("disbursed_at", F.to_timestamp("disbursed_at"))
+        .withColumn("maturity_date", F.to_date("maturity_date"))
+        .withColumn("outstanding_balance", F.col("outstanding_balance").cast("double"))
+        .withColumn("total_paid", F.col("total_paid").cast("double"))
+        .join(customers, F.col("customer_id") == F.col("c_id"), "left")
+        .join(branches, F.col("branch_id") == F.col("b_id"), "left")
+        .drop("c_id", "b_id")
+        .select("account_id", "account_number", "application_id",
+                "customer_id", "customer_name", "branch_id", "branch_name",
+                "loan_type", "principal_amount", "interest_rate",
+                "tenure_months", "emi_amount", "disbursed_at", "maturity_date",
+                "outstanding_balance", "total_paid", "status")
+    )
+    result.writeTo("nessie.silver.loan_accounts").createOrReplace()
+    logger.info("silver.loan_accounts: %d rows", result.count())
 
 
-# ---------------------------------------------------------------------------
-# Standalone entry-point
-# ---------------------------------------------------------------------------
+def transform_emi_repayments(spark: SparkSession) -> None:
+    df = spark.table("nessie.bronze.cdc_emi_repayments")
+    if df.count() == 0:
+        logger.info("bronze.cdc_emi_repayments is empty — skipping")
+        return
+    accounts = spark.table("nessie.silver.loan_accounts").select(
+        F.col("account_id").alias("a_id"),
+        F.col("account_number"),
+        F.col("loan_type"),
+        F.col("customer_name"),
+    )
+    result = (
+        deduplicate(df, "repayment_id")
+        .withColumn("emi_number", F.col("emi_number").cast("int"))
+        .withColumn("due_date", F.to_date("due_date"))
+        .withColumn("paid_date", F.to_date("paid_date"))
+        .withColumn("emi_amount", F.col("emi_amount").cast("double"))
+        .withColumn("principal_component", F.col("principal_component").cast("double"))
+        .withColumn("interest_component", F.col("interest_component").cast("double"))
+        .withColumn("penalty_amount", F.col("penalty_amount").cast("double"))
+        .withColumn("total_paid", F.col("total_paid").cast("double"))
+        .withColumn("days_overdue", F.col("days_overdue").cast("int"))
+        .join(accounts, F.col("account_id") == F.col("a_id"), "left")
+        .drop("a_id")
+        .select("repayment_id", "account_id", "account_number",
+                "customer_id", "customer_name", "loan_type",
+                "emi_number", "due_date", "paid_date", "emi_amount",
+                "principal_component", "interest_component", "penalty_amount",
+                "total_paid", "payment_mode", "status", "days_overdue")
+    )
+    result.writeTo("nessie.silver.emi_repayments").createOrReplace()
+    logger.info("silver.emi_repayments: %d rows", result.count())
 
-if __name__ == "__main__":
-    spark = SparkSession.builder.appName("bronze_to_silver").getOrCreate()
+
+def run(spark: SparkSession) -> None:
+    logger.info("--- Bronze → Silver ---")
     try:
-        run_bronze_to_silver(spark)
-    finally:
-        spark.stop()
+        transform_branches(spark)
+    except Exception as e:
+        logger.error("branches failed: %s", e)
+    try:
+        transform_loan_officers(spark)
+    except Exception as e:
+        logger.error("loan_officers failed: %s", e)
+    try:
+        transform_customers(spark)
+    except Exception as e:
+        logger.error("customers failed: %s", e)
+    try:
+        transform_loan_applications(spark)
+    except Exception as e:
+        logger.error("loan_applications failed: %s", e)
+    try:
+        transform_loan_accounts(spark)
+    except Exception as e:
+        logger.error("loan_accounts failed: %s", e)
+    try:
+        transform_emi_repayments(spark)
+    except Exception as e:
+        logger.error("emi_repayments failed: %s", e)
+    logger.info("--- Bronze → Silver complete ---")

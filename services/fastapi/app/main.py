@@ -1,125 +1,77 @@
-"""FastAPI data ingestion service for the e-commerce datalake.
-
-This is the application entry-point.  It:
-  * Mounts the customer, order, and payment routers
-  * Serves Jinja2 templates and static files
-  * Initialises Bronze Iceberg tables on startup
-  * Exposes a /health endpoint and /api/stats summary
-"""
-
-from __future__ import annotations
-
-import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
-
+import os
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import select, func
 
-from app.database import init_tables, scan_table
-from app.models import StatsResponse
-from app.routes import customers, orders, payments
+from .database import AsyncSessionLocal
+from .models import Customer, LoanApplication, LoanAccount, EmiRepayment
+from .routes import branches, customers, officers, applications, accounts, repayments
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-)
-logger = logging.getLogger(__name__)
+APP_DIR = os.path.dirname(__file__)
 
-
-# ---------------------------------------------------------------------------
-# Lifespan — replaces deprecated @app.on_event("startup")
-# ---------------------------------------------------------------------------
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialise Iceberg tables when the application starts."""
-    logger.info("Starting up — initialising Bronze Iceberg tables …")
-    try:
-        init_tables()
-    except Exception:
-        logger.exception("Table initialisation failed — the app will start but writes may fail")
+async def lifespan(app: FastAPI):
+    # Tables are created by services/postgres/init.sql on DB startup
     yield
-    logger.info("Shutting down …")
 
 
-# ---------------------------------------------------------------------------
-# App factory
-# ---------------------------------------------------------------------------
+app = FastAPI(title="Loan Services Data Lake", lifespan=lifespan)
 
-app = FastAPI(
-    title="Datalake Ingestion API",
-    description="E-commerce data ingestion into the Iceberg Bronze layer",
-    version="1.0.0",
-    lifespan=lifespan,
-)
+app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
+templates = Jinja2Templates(directory=os.path.join(APP_DIR, "templates"))
 
-# Static files & templates
-app.mount("/static", StaticFiles(directory="app/static"), name="static")
-templates = Jinja2Templates(directory="app/templates")
-
-# Include routers
+# Register all routers
+app.include_router(branches.router)
 app.include_router(customers.router)
-app.include_router(orders.router)
-app.include_router(payments.router)
+app.include_router(officers.router)
+app.include_router(applications.router)
+app.include_router(accounts.router)
+app.include_router(repayments.router)
 
 
-# ---------------------------------------------------------------------------
-# Root / Home
-# ---------------------------------------------------------------------------
+@app.get("/")
+async def home(request: Request):
+    return templates.TemplateResponse("index.html", {"request": request})
 
-@app.get("/", response_class=HTMLResponse)
-async def home(request: Request) -> HTMLResponse:
-    """Render the home page with summary stat cards."""
-    stats = _compute_stats()
-    return templates.TemplateResponse(
-        "index.html",
-        {"request": request, "stats": stats},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Health check
-# ---------------------------------------------------------------------------
 
 @app.get("/health")
-async def health_check() -> dict:
-    """Simple health check for Docker and load-balancer probes."""
-    return {"status": "healthy", "service": "fastapi-ingestion"}
+async def health():
+    return {"status": "ok"}
 
 
-# ---------------------------------------------------------------------------
-# Stats API
-# ---------------------------------------------------------------------------
-
-@app.get("/api/stats", response_model=StatsResponse)
-async def api_stats() -> StatsResponse:
-    """Return summary statistics for the Streamlit dashboard."""
-    return _compute_stats()
-
-
-def _compute_stats() -> StatsResponse:
-    """Aggregate stats across the three Bronze tables."""
-    try:
-        cust_table = scan_table("bronze.raw_customers")
-        ord_table = scan_table("bronze.raw_orders")
-        pay_table = scan_table("bronze.raw_payments")
-
-        total_revenue = 0.0
-        if ord_table.num_rows > 0 and "total_amount" in ord_table.column_names:
-            total_revenue = sum(ord_table.column("total_amount").to_pylist())
-
-        return StatsResponse(
-            total_customers=cust_table.num_rows,
-            total_orders=ord_table.num_rows,
-            total_payments=pay_table.num_rows,
-            total_revenue=round(total_revenue, 2),
-        )
-    except Exception as exc:
-        logger.error("Failed to compute stats: %s", exc)
-        return StatsResponse()
+@app.get("/api/stats")
+async def stats():
+    async with AsyncSessionLocal() as db:
+        try:
+            total_customers = (await db.execute(select(func.count(Customer.customer_id)))).scalar() or 0
+            total_applications = (await db.execute(select(func.count(LoanApplication.application_id)))).scalar() or 0
+            total_disbursed = (await db.execute(
+                select(func.coalesce(func.sum(LoanAccount.principal_amount), 0))
+            )).scalar() or 0
+            active_loans = (await db.execute(
+                select(func.count(LoanAccount.account_id)).where(LoanAccount.status == "active")
+            )).scalar() or 0
+            defaulted_loans = (await db.execute(
+                select(func.count(LoanAccount.account_id)).where(LoanAccount.status == "defaulted")
+            )).scalar() or 0
+            total_outstanding = (await db.execute(
+                select(func.coalesce(func.sum(LoanAccount.outstanding_balance), 0))
+            )).scalar() or 0
+            return {
+                "total_customers": total_customers,
+                "total_applications": total_applications,
+                "total_disbursed": float(total_disbursed),
+                "active_loans": active_loans,
+                "defaulted_loans": defaulted_loans,
+                "total_outstanding": float(total_outstanding),
+            }
+        except Exception as e:
+            return {
+                "total_customers": 0, "total_applications": 0,
+                "total_disbursed": 0.0, "active_loans": 0,
+                "defaulted_loans": 0, "total_outstanding": 0.0,
+                "error": str(e),
+            }

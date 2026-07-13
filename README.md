@@ -1,34 +1,61 @@
-# Datalake
+# Loan Services Data Lake
 
-A real-time data lake built on the Medallion Architecture (Bronze -> Silver -> Gold).
+Real-time CDC pipeline that syncs an RDBMS to a Lakehouse using Debezium, Kafka, Apache Iceberg, and PySpark.
 
-## Tech Stack
-- **Storage/Catalog**: Apache Iceberg, Nessie, MinIO, PostgreSQL
-- **Compute**: Apache Spark (PySpark)
-- **Ingestion**: FastAPI
-- **Visualization**: Streamlit
+## Architecture
 
-## How to run
-
-1. Setup environment variables:
-```bash
-cp .env.example .env
+```
+FastAPI (Loan Forms) → PostgreSQL (WAL) → Debezium → Kafka → PySpark Streaming → Iceberg Bronze
+                                                                                        ↓
+                                                                             Spark Batch ETL (30s)
+                                                                                    ↓       ↓
+                                                                                 Silver    Gold → Streamlit
 ```
 
-2. Start all services:
+## Stack
+
+| Layer | Technology |
+|---|---|
+| Ingestion | FastAPI + SQLAlchemy → PostgreSQL |
+| CDC | Debezium PostgreSQL Connector |
+| Messaging | Kafka (KRaft, no Zookeeper) |
+| Storage | MinIO (S3-compatible) |
+| Catalog | Apache Nessie (Iceberg REST) |
+| Processing | PySpark Structured Streaming + Batch ETL |
+| Table Format | Apache Iceberg (Bronze / Silver / Gold) |
+| Dashboard | Streamlit + Plotly |
+
+## Quick Start
+
 ```bash
+# 1. Clone and configure environment
+git clone https://github.com/Mayank-Bansal24/Datalake.git
+cd Datalake
+cp .env.example .env          # edit credentials if needed
+
+# 2. Start all 15 services
 docker-compose up -d
-```
 
-3. (Optional) Generate sample data:
-```bash
+# 3. Wait ~2-3 minutes for startup, then check
+docker-compose ps
+
+# 4. Seed realistic loan data (triggers CDC pipeline)
 pip install requests
 python scripts/seed_data.py
+
+# 5. Access services
+#   FastAPI:       http://localhost:8000
+#   Streamlit:     http://localhost:8501
+#   Spark UI:      http://localhost:8080
+#   MinIO Console: http://localhost:9001  (admin / minio_secret_2025)
+#   Kafka Connect: http://localhost:8083/connectors
+#   Nessie API:    http://localhost:19120/api/v2/trees
 ```
 
-## Services
-- FastAPI (Data Ingestion): http://localhost:8000
-- Streamlit (Dashboard): http://localhost:8501
-- Spark Master UI: http://localhost:8080
-- MinIO Console: http://localhost:9001
-- Nessie API: http://localhost:19120
+## Domain Model
+
+**Branches → Customers / Officers → Loan Applications → Loan Accounts → EMI Repayments**
+
+Loan lifecycle: `applied → under_review → approved/rejected → active → closed/defaulted`
+
+EMI statuses: `on_time | late | defaulted | prepaid`

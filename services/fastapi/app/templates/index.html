@@ -1,61 +1,103 @@
 {% extends "base.html" %}
-{% block title %}Home — Datalake Ingestion{% endblock %}
-
+{% block title %}Home — Loan Services Data Lake{% endblock %}
 {% block content %}
 <div class="page-header">
-    <h1>E-Commerce Datalake</h1>
-    <p>Real-time data ingestion into the Iceberg Bronze layer</p>
+  <h1>Loan Services Data Lake</h1>
+  <p class="subtitle">Real-time CDC Pipeline: PostgreSQL → Debezium → Kafka → Iceberg (Bronze→Silver→Gold) → Streamlit</p>
 </div>
 
-<!-- Stats Cards -->
-<div class="stats-grid">
-    <div class="stat-card purple">
-        <div class="stat-icon">👤</div>
-        <div class="stat-value">{{ stats.total_customers }}</div>
-        <div class="stat-label">Total Customers</div>
-    </div>
-    <div class="stat-card blue">
-        <div class="stat-icon">📦</div>
-        <div class="stat-value">{{ stats.total_orders }}</div>
-        <div class="stat-label">Total Orders</div>
-    </div>
-    <div class="stat-card emerald">
-        <div class="stat-icon">💳</div>
-        <div class="stat-value">{{ stats.total_payments }}</div>
-        <div class="stat-label">Total Payments</div>
-    </div>
-    <div class="stat-card amber">
-        <div class="stat-icon">💰</div>
-        <div class="stat-value">${{ "%.2f"|format(stats.total_revenue) }}</div>
-        <div class="stat-label">Total Revenue</div>
-    </div>
+<div class="stats-grid" id="stats-grid">
+  <div class="stat-card loading">
+    <div class="stat-icon">👥</div>
+    <div class="stat-value" id="total-customers">—</div>
+    <div class="stat-label">Total Customers</div>
+  </div>
+  <div class="stat-card loading">
+    <div class="stat-icon">📋</div>
+    <div class="stat-value" id="total-applications">—</div>
+    <div class="stat-label">Total Applications</div>
+  </div>
+  <div class="stat-card loading">
+    <div class="stat-icon">✅</div>
+    <div class="stat-value" id="active-loans">—</div>
+    <div class="stat-label">Active Loans</div>
+  </div>
+  <div class="stat-card loading">
+    <div class="stat-icon">💰</div>
+    <div class="stat-value" id="total-disbursed">—</div>
+    <div class="stat-label">Total Disbursed (₹)</div>
+  </div>
+  <div class="stat-card loading">
+    <div class="stat-icon">⚠️</div>
+    <div class="stat-value" id="defaulted-loans">—</div>
+    <div class="stat-label">Defaulted Loans</div>
+  </div>
+  <div class="stat-card loading">
+    <div class="stat-icon">📊</div>
+    <div class="stat-value" id="total-outstanding">—</div>
+    <div class="stat-label">Outstanding Balance (₹)</div>
+  </div>
 </div>
 
-<!-- Quick Links -->
-<div class="card">
-    <h2>⚡ Quick Actions</h2>
-    <div class="quick-links">
-        <a href="/customers" class="quick-link">
-            <div class="link-icon purple">👤</div>
-            <div class="link-text">
-                <h3>Manage Customers</h3>
-                <p>Add new customers and view existing records</p>
-            </div>
-        </a>
-        <a href="/orders" class="quick-link">
-            <div class="link-icon blue">📦</div>
-            <div class="link-text">
-                <h3>Create Orders</h3>
-                <p>Place new orders with line items from the product catalog</p>
-            </div>
-        </a>
-        <a href="/payments" class="quick-link">
-            <div class="link-icon emerald">💳</div>
-            <div class="link-text">
-                <h3>Record Payments</h3>
-                <p>Log payments against existing orders</p>
-            </div>
-        </a>
+<div class="pipeline-banner">
+  <h3>CDC Pipeline Architecture</h3>
+  <div class="pipeline-flow">
+    <div class="pipeline-step">
+      <div class="step-icon">📝</div>
+      <div>FastAPI Forms</div>
     </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step">
+      <div class="step-icon">🐘</div>
+      <div>PostgreSQL</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step">
+      <div class="step-icon">🔄</div>
+      <div>Debezium CDC</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step">
+      <div class="step-icon">📨</div>
+      <div>Kafka</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step">
+      <div class="step-icon">⚡</div>
+      <div>Spark Streaming</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step gold">
+      <div class="step-icon">🏔️</div>
+      <div>Iceberg (Bronze→Silver→Gold)</div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="pipeline-step">
+      <div class="step-icon">📈</div>
+      <div>Streamlit Dashboard</div>
+    </div>
+  </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function loadStats() {
+  try {
+    const res = await fetch('/api/stats');
+    const data = await res.json();
+    const fmt = v => v >= 1e7 ? (v/1e7).toFixed(2) + ' Cr' : v >= 1e5 ? (v/1e5).toFixed(2) + ' L' : v.toFixed(0);
+    document.getElementById('total-customers').textContent = data.total_customers;
+    document.getElementById('total-applications').textContent = data.total_applications;
+    document.getElementById('active-loans').textContent = data.active_loans;
+    document.getElementById('total-disbursed').textContent = fmt(data.total_disbursed);
+    document.getElementById('defaulted-loans').textContent = data.defaulted_loans;
+    document.getElementById('total-outstanding').textContent = fmt(data.total_outstanding);
+    document.querySelectorAll('.stat-card').forEach(c => c.classList.remove('loading'));
+  } catch(e) {
+    console.error('Stats load failed', e);
+  }
+}
+loadStats();
+setInterval(loadStats, 15000);
+</script>
 {% endblock %}

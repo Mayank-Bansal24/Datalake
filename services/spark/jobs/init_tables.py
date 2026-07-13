@@ -1,180 +1,176 @@
 """
-init_tables.py — Initialize all Iceberg namespaces and tables.
-
-Creates the bronze, silver, and gold namespaces and all tables
-required by the Medallion Architecture ETL pipeline. Safe to run
-repeatedly thanks to IF NOT EXISTS guards.
+init_tables.py — Create all Bronze, Silver, and Gold Iceberg namespaces and tables.
+Called once on pipeline startup to ensure schema exists before ETL runs.
 """
 
 import logging
+
 from pyspark.sql import SparkSession
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-)
 logger = logging.getLogger("init_tables")
 
 
-# ---------------------------------------------------------------------------
-# Schema definitions per layer
-# ---------------------------------------------------------------------------
-
-NAMESPACES: list[str] = ["bronze", "silver", "gold"]
-
-BRONZE_TABLES: dict[str, str] = {
-    "bronze.raw_customers": """
-        CREATE TABLE IF NOT EXISTS bronze.raw_customers (
-            customer_id   STRING,
-            name          STRING,
-            email         STRING,
-            phone         STRING,
-            address       STRING,
-            created_at    STRING
-        ) USING iceberg
-    """,
-    "bronze.raw_orders": """
-        CREATE TABLE IF NOT EXISTS bronze.raw_orders (
-            order_id      STRING,
-            customer_id   STRING,
-            status        STRING,
-            total_amount  DOUBLE,
-            items_json    STRING,
-            created_at    STRING
-        ) USING iceberg
-    """,
-    "bronze.raw_payments": """
-        CREATE TABLE IF NOT EXISTS bronze.raw_payments (
-            payment_id      STRING,
-            order_id        STRING,
-            amount          DOUBLE,
-            payment_method  STRING,
-            status          STRING,
-            created_at      STRING
-        ) USING iceberg
-    """,
-}
-
-SILVER_TABLES: dict[str, str] = {
-    "silver.customers": """
-        CREATE TABLE IF NOT EXISTS silver.customers (
-            customer_id   STRING,
-            name          STRING,
-            email         STRING,
-            phone         STRING,
-            address       STRING,
-            created_at    TIMESTAMP
-        ) USING iceberg
-    """,
-    "silver.orders": """
-        CREATE TABLE IF NOT EXISTS silver.orders (
-            order_id        STRING,
-            customer_id     STRING,
-            customer_name   STRING,
-            customer_email  STRING,
-            status          STRING,
-            total_amount    DOUBLE,
-            items_json      STRING,
-            created_at      TIMESTAMP
-        ) USING iceberg
-    """,
-    "silver.payments": """
-        CREATE TABLE IF NOT EXISTS silver.payments (
-            payment_id      STRING,
-            order_id        STRING,
-            customer_id     STRING,
-            order_status    STRING,
-            order_amount    DOUBLE,
-            amount          DOUBLE,
-            payment_method  STRING,
-            status          STRING,
-            created_at      TIMESTAMP
-        ) USING iceberg
-    """,
-}
-
-GOLD_TABLES: dict[str, str] = {
-    "gold.revenue_daily": """
-        CREATE TABLE IF NOT EXISTS gold.revenue_daily (
-            date             DATE,
-            total_revenue    DOUBLE,
-            order_count      LONG,
-            avg_order_value  DOUBLE
-        ) USING iceberg
-    """,
-    "gold.customer_lifetime_value": """
-        CREATE TABLE IF NOT EXISTS gold.customer_lifetime_value (
-            customer_id      STRING,
-            customer_name    STRING,
-            total_orders     LONG,
-            total_spent      DOUBLE,
-            avg_order_value  DOUBLE,
-            first_order_date DATE,
-            last_order_date  DATE
-        ) USING iceberg
-    """,
-    "gold.order_status_summary": """
-        CREATE TABLE IF NOT EXISTS gold.order_status_summary (
-            status         STRING,
-            order_count    LONG,
-            total_revenue  DOUBLE
-        ) USING iceberg
-    """,
-    "gold.payment_analytics": """
-        CREATE TABLE IF NOT EXISTS gold.payment_analytics (
-            payment_method  STRING,
-            total_payments  LONG,
-            total_amount    DOUBLE,
-            success_rate    DOUBLE
-        ) USING iceberg
-    """,
-    "gold.daily_customer_orders": """
-        CREATE TABLE IF NOT EXISTS gold.daily_customer_orders (
-            date            DATE,
-            new_customers   LONG,
-            total_orders    LONG,
-            total_revenue   DOUBLE
-        ) USING iceberg
-    """,
-}
-
-ALL_TABLES: dict[str, str] = {**BRONZE_TABLES, **SILVER_TABLES, **GOLD_TABLES}
-
-
-# ---------------------------------------------------------------------------
-# Public helpers
-# ---------------------------------------------------------------------------
-
-
-def create_namespaces(spark: SparkSession) -> None:
-    """Create bronze / silver / gold namespaces if they don't exist."""
-    for ns in NAMESPACES:
+def init_tables(spark: SparkSession) -> None:
+    logger.info("Creating namespaces ...")
+    for ns in ["nessie.bronze", "nessie.silver", "nessie.gold"]:
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}")
-        logger.info("✓ Namespace '%s' ready", ns)
+        logger.info("  namespace: %s", ns)
 
+    ddl_statements = [
+        # ──────────────── BRONZE ────────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_branches (
+            branch_id STRING, branch_name STRING, city STRING,
+            region STRING, ifsc_code STRING, address STRING,
+            phone STRING, is_active STRING,
+            created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_customers (
+            customer_id STRING, customer_code STRING, full_name STRING,
+            date_of_birth STRING, gender STRING, pan_number STRING,
+            aadhar_number STRING, email STRING, phone STRING,
+            address STRING, city STRING, state STRING, pincode STRING,
+            annual_income STRING, credit_score STRING, kyc_status STRING,
+            branch_id STRING, created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_loan_officers (
+            officer_id STRING, employee_id STRING, full_name STRING,
+            email STRING, phone STRING, designation STRING,
+            branch_id STRING, is_active STRING, joined_at STRING,
+            created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_loan_applications (
+            application_id STRING, application_number STRING,
+            customer_id STRING, officer_id STRING, branch_id STRING,
+            loan_type STRING, amount_requested STRING, tenure_months STRING,
+            purpose STRING, status STRING, applied_at STRING,
+            reviewed_at STRING, decision_at STRING, rejection_reason STRING,
+            created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_loan_accounts (
+            account_id STRING, account_number STRING, application_id STRING,
+            customer_id STRING, branch_id STRING, loan_type STRING,
+            principal_amount STRING, interest_rate STRING, tenure_months STRING,
+            emi_amount STRING, disbursed_at STRING, maturity_date STRING,
+            outstanding_balance STRING, total_paid STRING, status STRING,
+            created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.bronze.cdc_emi_repayments (
+            repayment_id STRING, account_id STRING, customer_id STRING,
+            emi_number STRING, due_date STRING, paid_date STRING,
+            emi_amount STRING, principal_component STRING,
+            interest_component STRING, penalty_amount STRING,
+            total_paid STRING, payment_mode STRING,
+            status STRING, days_overdue STRING,
+            created_at STRING, updated_at STRING,
+            _op STRING, _ts_ms BIGINT, _kafka_topic STRING, _ingested_at TIMESTAMP
+        ) USING iceberg""",
 
-def create_tables(spark: SparkSession) -> None:
-    """Create every table across all three layers."""
-    for table_name, ddl in ALL_TABLES.items():
-        spark.sql(ddl)
-        logger.info("✓ Table '%s' ready", table_name)
+        # ──────────────── SILVER ────────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS nessie.silver.branches (
+            branch_id STRING, branch_name STRING, city STRING,
+            region STRING, ifsc_code STRING, address STRING,
+            phone STRING, is_active BOOLEAN,
+            created_at TIMESTAMP, updated_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.silver.customers (
+            customer_id STRING, customer_code STRING, full_name STRING,
+            date_of_birth DATE, gender STRING, pan_number STRING,
+            email STRING, phone STRING, city STRING, state STRING,
+            annual_income DOUBLE, credit_score INT, kyc_status STRING,
+            branch_id STRING, branch_name STRING, age INT,
+            created_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.silver.loan_officers (
+            officer_id STRING, employee_id STRING, full_name STRING,
+            email STRING, designation STRING, branch_id STRING,
+            branch_name STRING, is_active BOOLEAN,
+            joined_at DATE, created_at TIMESTAMP
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.silver.loan_applications (
+            application_id STRING, application_number STRING,
+            customer_id STRING, customer_name STRING,
+            officer_id STRING, officer_name STRING,
+            branch_id STRING, branch_name STRING,
+            loan_type STRING, amount_requested DOUBLE,
+            tenure_months INT, purpose STRING, status STRING,
+            applied_at TIMESTAMP, decision_at TIMESTAMP,
+            rejection_reason STRING
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.silver.loan_accounts (
+            account_id STRING, account_number STRING, application_id STRING,
+            customer_id STRING, customer_name STRING,
+            branch_id STRING, branch_name STRING, loan_type STRING,
+            principal_amount DOUBLE, interest_rate DOUBLE,
+            tenure_months INT, emi_amount DOUBLE,
+            disbursed_at TIMESTAMP, maturity_date DATE,
+            outstanding_balance DOUBLE, total_paid DOUBLE, status STRING
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.silver.emi_repayments (
+            repayment_id STRING, account_id STRING, account_number STRING,
+            customer_id STRING, customer_name STRING, loan_type STRING,
+            emi_number INT, due_date DATE, paid_date DATE,
+            emi_amount DOUBLE, principal_component DOUBLE,
+            interest_component DOUBLE, penalty_amount DOUBLE,
+            total_paid DOUBLE, payment_mode STRING,
+            status STRING, days_overdue INT
+        ) USING iceberg""",
 
+        # ──────────────── GOLD ──────────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS nessie.gold.portfolio_summary (
+            total_loans LONG, active_loans LONG, closed_loans LONG,
+            defaulted_loans LONG, total_principal DOUBLE,
+            total_outstanding DOUBLE, total_collected DOUBLE,
+            avg_interest_rate DOUBLE, npa_count LONG,
+            npa_amount DOUBLE, snapshot_date DATE
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.gold.branch_performance (
+            branch_id STRING, branch_name STRING, city STRING, region STRING,
+            total_applications LONG, approved_count LONG, rejected_count LONG,
+            active_loans LONG, total_disbursed DOUBLE,
+            outstanding_balance DOUBLE, collection_efficiency DOUBLE,
+            npa_count LONG
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.gold.application_funnel (
+            loan_type STRING, applied_count LONG, under_review_count LONG,
+            approved_count LONG, rejected_count LONG, disbursed_count LONG,
+            active_count LONG, closed_count LONG, defaulted_count LONG,
+            approval_rate DOUBLE, disbursement_rate DOUBLE
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.gold.repayment_health (
+            loan_type STRING, total_emis LONG, on_time_count LONG,
+            late_count LONG, defaulted_count LONG, prepaid_count LONG,
+            on_time_rate DOUBLE, default_rate DOUBLE,
+            total_penalty DOUBLE, avg_days_overdue DOUBLE
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.gold.customer_credit_profile (
+            credit_band STRING, customer_count LONG, avg_income DOUBLE,
+            total_loan_amount DOUBLE, avg_loan_amount DOUBLE, default_rate DOUBLE
+        ) USING iceberg""",
+        """CREATE TABLE IF NOT EXISTS nessie.gold.monthly_disbursements (
+            month STRING, loan_type STRING,
+            disbursement_count LONG, total_amount DOUBLE, avg_amount DOUBLE
+        ) USING iceberg""",
+    ]
 
-def initialize_all(spark: SparkSession) -> None:
-    """One-shot convenience: namespaces + tables."""
-    logger.info("═══ Initializing Iceberg namespaces & tables ═══")
-    create_namespaces(spark)
-    create_tables(spark)
-    logger.info("═══ Initialization complete ═══")
+    for ddl in ddl_statements:
+        table_name = ddl.strip().split("nessie.")[1].split(" ")[0]
+        try:
+            spark.sql(ddl)
+            logger.info("  ✓ %s", table_name)
+        except Exception as e:
+            logger.warning("  skipped %s: %s", table_name, e)
 
+    logger.info("Schema initialization complete.")
 
-# ---------------------------------------------------------------------------
-# Standalone entry-point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     spark = SparkSession.builder.appName("init_tables").getOrCreate()
-    try:
-        initialize_all(spark)
-    finally:
-        spark.stop()
+    spark.sparkContext.setLogLevel("WARN")
+    init_tables(spark)
+    spark.stop()

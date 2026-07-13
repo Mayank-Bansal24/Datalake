@@ -1,150 +1,82 @@
 """
-run_pipeline.py — Continuous ETL orchestrator for the Medallion Architecture.
+run_pipeline.py — ETL orchestrator: Bronze → Silver → Gold in a continuous loop.
 
-Lifecycle:
-  1. Initialise all Iceberg namespaces and tables (idempotent).
-  2. Enter an infinite loop:
-     a. Run Bronze → Silver transformations.
-     b. Run Silver → Gold aggregations.
-     c. Print a summary with row counts per layer.
-     d. Sleep for ETL_INTERVAL_SECONDS (env var, default 30).
-  3. Errors inside a cycle are caught and logged; the loop continues.
+Initializes all tables on startup, then runs the full ETL pipeline every
+ETL_INTERVAL_SECONDS seconds (default: 30).
 """
 
-import os
-import sys
-import time
 import logging
-import traceback
+import os
+import time
 
 from pyspark.sql import SparkSession
 
-# ---------------------------------------------------------------------------
-# Logging setup
-# ---------------------------------------------------------------------------
+from init_tables import init_tables
+from bronze_to_silver import run as bronze_to_silver
+from silver_to_gold import run as silver_to_gold
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
 )
-logger = logging.getLogger("etl_pipeline")
+logger = logging.getLogger("run_pipeline")
 
-# ---------------------------------------------------------------------------
-# Import sibling modules — they live in the same /opt/spark/jobs/ directory
-# ---------------------------------------------------------------------------
-
-# Ensure the jobs directory is on sys.path so we can import siblings
-_jobs_dir = os.path.dirname(os.path.abspath(__file__))
-if _jobs_dir not in sys.path:
-    sys.path.insert(0, _jobs_dir)
-
-from init_tables import initialize_all          # noqa: E402
-from bronze_to_silver import run_bronze_to_silver  # noqa: E402
-from silver_to_gold import run_silver_to_gold      # noqa: E402
+ETL_INTERVAL = int(os.getenv("ETL_INTERVAL_SECONDS", "30"))
 
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-ETL_INTERVAL_SECONDS: int = int(os.environ.get("ETL_INTERVAL_SECONDS", "30"))
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _print_summary(
-    cycle: int,
-    silver_counts: dict[str, int],
-    gold_counts: dict[str, int],
-    elapsed: float,
-) -> None:
-    """Log a human-readable summary table after each ETL cycle."""
-    border = "═" * 55
-    logger.info(border)
-    logger.info("  ETL Cycle #%d complete  (%.1fs)", cycle, elapsed)
-    logger.info(border)
-
-    logger.info("  %-38s %8s", "Silver Layer", "Rows")
-    logger.info("  %s", "─" * 48)
-    for table, count in silver_counts.items():
-        logger.info("  %-38s %8d", table, count)
-
-    logger.info("")
-    logger.info("  %-38s %8s", "Gold Layer", "Rows")
-    logger.info("  %s", "─" * 48)
-    for table, count in gold_counts.items():
-        logger.info("  %-38s %8d", table, count)
-
-    logger.info(border)
-
-
-# ---------------------------------------------------------------------------
-# Main loop
-# ---------------------------------------------------------------------------
+def get_row_counts(spark: SparkSession) -> None:
+    """Log row counts for all Iceberg layers."""
+    tables = [
+        # Bronze
+        "nessie.bronze.cdc_branches", "nessie.bronze.cdc_customers",
+        "nessie.bronze.cdc_loan_officers", "nessie.bronze.cdc_loan_applications",
+        "nessie.bronze.cdc_loan_accounts", "nessie.bronze.cdc_emi_repayments",
+        # Silver
+        "nessie.silver.branches", "nessie.silver.customers",
+        "nessie.silver.loan_officers", "nessie.silver.loan_applications",
+        "nessie.silver.loan_accounts", "nessie.silver.emi_repayments",
+        # Gold
+        "nessie.gold.portfolio_summary", "nessie.gold.branch_performance",
+        "nessie.gold.application_funnel", "nessie.gold.repayment_health",
+        "nessie.gold.customer_credit_profile", "nessie.gold.monthly_disbursements",
+    ]
+    logger.info("─── Row counts ───")
+    for t in tables:
+        try:
+            count = spark.table(t).count()
+            logger.info("  %-50s %d", t, count)
+        except Exception:
+            logger.info("  %-50s (not yet available)", t)
 
 
 def main() -> None:
-    """Entry-point: build SparkSession, init tables, run ETL loop."""
-    spark = SparkSession.builder.appName("etl_pipeline").getOrCreate()
-
-    # ------------------------------------------------------------------
-    # Step 1 — Initialise namespaces & tables (safe to call every start)
-    # ------------------------------------------------------------------
-    logger.info("▶ Pipeline starting — initialising tables …")
-    try:
-        initialize_all(spark)
-    except Exception:
-        logger.error(
-            "Failed to initialise tables — will retry next cycle.\n%s",
-            traceback.format_exc(),
-        )
-
-    # ------------------------------------------------------------------
-    # Step 2 — Continuous ETL loop
-    # ------------------------------------------------------------------
-    cycle: int = 0
-    logger.info(
-        "▶ Entering ETL loop  (interval = %ds)", ETL_INTERVAL_SECONDS
+    spark = (
+        SparkSession.builder
+        .appName("etl_pipeline")
+        .getOrCreate()
     )
+    spark.sparkContext.setLogLevel("WARN")
 
+    logger.info("ETL Pipeline starting. Interval: %ds", ETL_INTERVAL)
+    logger.info("Initializing schema ...")
+    init_tables(spark)
+
+    cycle = 0
     while True:
         cycle += 1
-        logger.info("━━━ Cycle #%d started ━━━", cycle)
-        cycle_start = time.time()
-
-        silver_counts: dict[str, int] = {}
-        gold_counts: dict[str, int] = {}
-
+        logger.info("════ Cycle %d ════", cycle)
         try:
-            # Bronze → Silver
-            silver_counts = run_bronze_to_silver(spark)
-        except Exception:
-            logger.error(
-                "Bronze → Silver failed in cycle #%d:\n%s",
-                cycle,
-                traceback.format_exc(),
-            )
-
+            bronze_to_silver(spark)
+        except Exception as e:
+            logger.error("bronze_to_silver failed: %s", e)
         try:
-            # Silver → Gold
-            gold_counts = run_silver_to_gold(spark)
-        except Exception:
-            logger.error(
-                "Silver → Gold failed in cycle #%d:\n%s",
-                cycle,
-                traceback.format_exc(),
-            )
+            silver_to_gold(spark)
+        except Exception as e:
+            logger.error("silver_to_gold failed: %s", e)
 
-        elapsed = time.time() - cycle_start
-        _print_summary(cycle, silver_counts, gold_counts, elapsed)
-
-        logger.info(
-            "💤 Sleeping %ds until next cycle …", ETL_INTERVAL_SECONDS
-        )
-        time.sleep(ETL_INTERVAL_SECONDS)
+        get_row_counts(spark)
+        logger.info("Sleeping %ds ...", ETL_INTERVAL)
+        time.sleep(ETL_INTERVAL)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block title %}Loan Accounts{% endblock %}
+{% block content %}
+<div class="page-header">
+  <h1>Loan Accounts</h1>
+  <p class="subtitle">Create loan accounts for approved applications</p>
+</div>
+<div class="two-col">
+  <div class="card form-card">
+    <h2>Open Loan Account</h2>
+    <form method="post" action="/accounts">
+      <div class="form-group">
+        <label>Approved Application</label>
+        <select name="application_id" id="app-select" required onchange="updateAppInfo()">
+          <option value="">— Select Approved Application —</option>
+          {% for a in approved_apps %}
+          <option value="{{ a.application_id }}"
+            data-loan-type="{{ a.loan_type }}"
+            data-amount="{{ a.amount_requested }}"
+            data-tenure="{{ a.tenure_months }}">
+            {{ a.application_number }} — {{ a.loan_type }} — ₹{{ '{:,.0f}'.format(a.amount_requested) }}
+          </option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="info-box" id="app-info" style="display:none">
+        <span id="info-text"></span>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label>Annual Interest Rate (%)</label>
+          <input type="number" step="0.01" name="interest_rate" id="interest-rate"
+                 placeholder="8.5" min="1" max="36" required oninput="calcEmi()"/>
+        </div>
+        <div class="form-group">
+          <label>EMI Amount (₹) <span class="badge badge-blue" id="emi-display">—</span></label>
+          <input type="number" step="0.01" name="emi_amount" id="emi-amount" readonly
+                 placeholder="Auto-calculated" required/>
+        </div>
+      </div>
+      <input type="hidden" name="maturity_date" id="maturity_date" value="2026-01-01"/>
+      <button type="submit" class="btn-primary">Open Account</button>
+    </form>
+  </div>
+
+  <div class="card table-card">
+    <h2>Accounts ({{ accounts|length }})</h2>
+    {% if accounts %}
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Number</th><th>Type</th><th>Principal</th><th>Rate</th><th>EMI</th><th>Outstanding</th><th>Status</th></tr></thead>
+        <tbody>
+        {% for a in accounts %}
+        <tr>
+          <td><code>{{ a.account_number }}</code></td>
+          <td>{{ a.loan_type }}</td>
+          <td>₹{{ '{:,.0f}'.format(a.principal_amount) }}</td>
+          <td>{{ a.interest_rate }}%</td>
+          <td>₹{{ '{:,.0f}'.format(a.emi_amount) }}</td>
+          <td>₹{{ '{:,.0f}'.format(a.outstanding_balance) }}</td>
+          <td><span class="badge {{ 'badge-emerald' if a.status == 'active' else 'badge-gray' if a.status == 'closed' else 'badge-red' }}">{{ a.status }}</span></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="empty-state">No loan accounts yet.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let selectedAmount = 0, selectedTenure = 0;
+
+function updateAppInfo() {
+  const sel = document.getElementById('app-select');
+  const opt = sel.options[sel.selectedIndex];
+  if (!opt.value) return;
+  selectedAmount = parseFloat(opt.dataset.amount);
+  selectedTenure = parseInt(opt.dataset.tenure);
+  const infoBox = document.getElementById('app-info');
+  infoBox.style.display = 'block';
+  document.getElementById('info-text').textContent =
+    `${opt.dataset.loanType} | ₹${Number(selectedAmount).toLocaleString()} | ${selectedTenure} months`;
+  // Set maturity date
+  const d = new Date();
+  d.setMonth(d.getMonth() + selectedTenure);
+  document.getElementById('maturity_date').value = d.toISOString().split('T')[0];
+  calcEmi();
+}
+
+function calcEmi() {
+  const rate = parseFloat(document.getElementById('interest-rate').value);
+  if (!rate || !selectedAmount || !selectedTenure) return;
+  const r = rate / 1200; // monthly rate
+  const n = selectedTenure;
+  const emi = selectedAmount * r * Math.pow(1+r, n) / (Math.pow(1+r, n) - 1);
+  const rounded = Math.round(emi * 100) / 100;
+  document.getElementById('emi-amount').value = rounded;
+  document.getElementById('emi-display').textContent = '₹' + rounded.toLocaleString('en-IN');
+}
+</script>
+{% endblock %}
