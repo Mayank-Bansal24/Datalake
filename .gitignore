@@ -1,8 +1,5 @@
-# Environment variables
-.env
-
 # Progress tracking (internal)
-progress.md
+# progress.md
 
 # Python
 __pycache__/
