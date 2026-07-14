@@ -1,7 +1,6 @@
+import sys, os
 import streamlit as st
-import requests, os
-sys.path = None  # reset
-import sys
+import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 KAFKA_CONNECT_URL = "http://kafka-connect:8083"
