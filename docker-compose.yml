@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
 
-  # ─── PostgreSQL: Loan Application DB (logical replication enabled) ───
+  # ─── PostgreSQL: Loan Application DB (logical replication for Debezium CDC) ─
   postgres-app:
     image: postgres:16-alpine
     container_name: postgres-app
@@ -13,8 +13,11 @@ services:
     command: >
       postgres
       -c wal_level=logical
-      -c max_replication_slots=10
-      -c max_wal_senders=10
+      -c max_replication_slots=4
+      -c max_wal_senders=4
+      -c shared_buffers=64MB
+      -c max_connections=20
+      -c wal_keep_size=64MB
     volumes:
       - pgapp_data:/var/lib/postgresql/data
       - ./services/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -28,7 +31,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── PostgreSQL: Nessie Catalog DB ───
+  # ─── PostgreSQL: Nessie Catalog DB (default wal_level — no CDC needed) ──────
   postgres-nessie:
     image: postgres:16-alpine
     container_name: postgres-nessie
@@ -36,6 +39,10 @@ services:
       POSTGRES_DB: ${NESSIE_POSTGRES_DB}
       POSTGRES_USER: ${NESSIE_POSTGRES_USER}
       POSTGRES_PASSWORD: ${NESSIE_POSTGRES_PASSWORD}
+    command: >
+      postgres
+      -c shared_buffers=32MB
+      -c max_connections=10
     volumes:
       - pgnessie_data:/var/lib/postgresql/data
     ports:
@@ -48,7 +55,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── Kafka (KRaft mode — no Zookeeper) ───
+  # ─── Kafka (KRaft mode — no Zookeeper, no Schema Registry) ──────────────────
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     container_name: kafka
@@ -67,6 +74,12 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      # ── JVM tuning: was ~1.5 GB default, now capped at 512 MB ───────────────
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+      KAFKA_JVM_PERFORMANCE_OPTS: "-XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:+ExplicitGCInvokesConcurrent"
+      # ── Retention tuning for demo (don't keep logs forever) ─────────────────
+      KAFKA_LOG_RETENTION_HOURS: 24
+      KAFKA_LOG_SEGMENT_BYTES: 104857600
     volumes:
       - kafka_data:/var/lib/kafka/data
     ports:
@@ -79,28 +92,8 @@ services:
     networks:
       - lakehouse
 
-  # ─── Schema Registry ───
-  schema-registry:
-    image: confluentinc/cp-schema-registry:7.6.0
-    container_name: schema-registry
-    depends_on:
-      kafka:
-        condition: service_healthy
-    environment:
-      SCHEMA_REGISTRY_HOST_NAME: schema-registry
-      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
-      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
-    ports:
-      - "8081:8081"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
-      interval: 15s
-      timeout: 10s
-      retries: 10
-    networks:
-      - lakehouse
-
-  # ─── Kafka Connect (with Debezium PostgreSQL connector) ───
+  # ─── Kafka Connect (Debezium PostgreSQL CDC connector) ───────────────────────
+  # NOTE: Schema Registry removed — using JsonConverter (no Avro needed for demo)
   kafka-connect:
     build:
       context: ./services/connect
@@ -108,8 +101,6 @@ services:
     container_name: kafka-connect
     depends_on:
       kafka:
-        condition: service_healthy
-      schema-registry:
         condition: service_healthy
       postgres-app:
         condition: service_healthy
@@ -129,6 +120,8 @@ services:
       CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
       CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
       CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+      # ── JVM tuning: was ~800 MB default, now capped at 512 MB ───────────────
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
     ports:
       - "8083:8083"
     healthcheck:
@@ -139,7 +132,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── Connect Init (registers Debezium connector) ───
+  # ─── Connect Init (registers Debezium connector once) ────────────────────────
   connect-init:
     build:
       context: ./services/connect
@@ -161,7 +154,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── MinIO (Object Storage) ───
+  # ─── MinIO (S3-compatible object storage for Iceberg Parquet files) ──────────
   minio:
     image: minio/minio:latest
     container_name: minio
@@ -182,7 +175,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── MinIO Init (creates warehouse bucket) ───
+  # ─── MinIO Init (creates warehouse bucket once) ──────────────────────────────
   minio-init:
     image: minio/mc:latest
     container_name: minio-init
@@ -199,7 +192,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── Nessie (Iceberg Catalog) ───
+  # ─── Nessie (Iceberg REST Catalog backed by postgres-nessie) ─────────────────
   nessie:
     image: ghcr.io/projectnessie/nessie:0.99.0
     container_name: nessie
@@ -212,7 +205,6 @@ services:
       quarkus.datasource.username: ${NESSIE_POSTGRES_USER}
       quarkus.datasource.password: ${NESSIE_POSTGRES_PASSWORD}
       quarkus.datasource.jdbc.url: jdbc:postgresql://postgres-nessie:5432/${NESSIE_POSTGRES_DB}
-      # Iceberg REST catalog warehouse configuration
       nessie.catalog.default-warehouse: warehouse
       nessie.catalog.warehouses.warehouse.location: s3://warehouse/
       nessie.catalog.service.s3.default-options.endpoint: http://minio:9000
@@ -220,9 +212,10 @@ services:
       nessie.catalog.service.s3.default-options.region: us-east-1
       nessie.catalog.service.s3.default-options.auth-type: STATIC
       nessie.catalog.service.s3.default-options.access-key: "urn:nessie-secret:quarkus:nessie.catalog.secrets.minio"
-      # Secret definition (name = access key ID, secret = secret access key)
       nessie.catalog.secrets.minio.name: ${MINIO_ROOT_USER}
       nessie.catalog.secrets.minio.secret: ${MINIO_ROOT_PASSWORD}
+      # ── JVM tuning: Quarkus default ~400 MB, now capped at 256 MB ──────────
+      JAVA_OPTS_APPEND: "-Xmx256m -Xms128m -XX:+UseG1GC"
     ports:
       - "19120:19120"
     healthcheck:
@@ -233,53 +226,15 @@ services:
     networks:
       - lakehouse
 
-  # ─── Spark Master ───
-  spark-master:
-    build:
-      context: ./services/spark
-      dockerfile: Dockerfile
-    container_name: spark-master
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
-    environment:
-      SPARK_MODE: master
-      SPARK_MASTER_HOST: spark-master
-    ports:
-      - "8080:8080"
-      - "7077:7077"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080"]
-      interval: 15s
-      timeout: 10s
-      retries: 10
-    networks:
-      - lakehouse
-
-  # ─── Spark Worker ───
-  spark-worker:
-    build:
-      context: ./services/spark
-      dockerfile: Dockerfile
-    container_name: spark-worker
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
-    depends_on:
-      spark-master:
-        condition: service_healthy
-    environment:
-      SPARK_MODE: worker
-      SPARK_WORKER_MEMORY: 4g
-      SPARK_WORKER_CORES: 4
-    networks:
-      - lakehouse
-
-  # ─── Kafka to Bronze (PySpark Structured Streaming — always-on) ───
+  # ─── Kafka → Bronze (PySpark Structured Streaming, local mode) ───────────────
+  # Removed standalone spark-master/worker cluster — local[2] is identical
+  # for a single-machine demo and saves ~1.6 GB RAM
   kafka-to-bronze:
     build:
       context: ./services/spark
       dockerfile: Dockerfile
     container_name: kafka-to-bronze
     depends_on:
-      spark-master:
-        condition: service_healthy
       kafka:
         condition: service_healthy
       nessie:
@@ -289,6 +244,8 @@ services:
     command: >
       /opt/spark/bin/spark-submit
       --master local[2]
+      --driver-memory 512m
+      --executor-memory 512m
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
       --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
       --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
@@ -305,6 +262,7 @@ services:
       --conf spark.hadoop.fs.s3a.secret.key=${MINIO_ROOT_PASSWORD}
       --conf spark.hadoop.fs.s3a.path.style.access=true
       --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+      --conf spark.ui.enabled=false
       /opt/spark/jobs/kafka_to_bronze.py
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
@@ -312,22 +270,22 @@ services:
     networks:
       - lakehouse
 
-  # ─── ETL Pipeline (Bronze → Silver → Gold, every 30s) ───
+  # ─── ETL Pipeline (Bronze → Silver → Gold, every 30s, local mode) ───────────
   etl-pipeline:
     build:
       context: ./services/spark
       dockerfile: Dockerfile
     container_name: etl-pipeline
     depends_on:
-      spark-master:
-        condition: service_healthy
       nessie:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
     command: >
       /opt/spark/bin/spark-submit
-      --master spark://spark-master:7077
+      --master local[2]
+      --driver-memory 512m
+      --executor-memory 512m
       --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
       --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
       --conf spark.sql.catalog.nessie.type=rest
@@ -343,6 +301,7 @@ services:
       --conf spark.hadoop.fs.s3a.secret.key=${MINIO_ROOT_PASSWORD}
       --conf spark.hadoop.fs.s3a.path.style.access=true
       --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+      --conf spark.ui.enabled=false
       /opt/spark/jobs/run_pipeline.py
     environment:
       ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS}
@@ -350,7 +309,7 @@ services:
     networks:
       - lakehouse
 
-  # ─── FastAPI (Loan Data Ingestion Forms) ───
+  # ─── FastAPI (JSON REST API for loan data) ───────────────────────────────────
   fastapi:
     build:
       context: ./services/fastapi
@@ -375,7 +334,24 @@ services:
     networks:
       - lakehouse
 
-  # ─── Next.js Frontend (Dashboard + Forms) ───
+  # ─── Seed Data Init (runs once after FastAPI is healthy, then exits) ─────────
+  # restart: "no" ensures this runs exactly once per docker-compose up.
+  # Re-running is idempotent — it skips records that already exist.
+  seed-data:
+    build:
+      context: ./services/seed
+      dockerfile: Dockerfile
+    container_name: seed-data
+    depends_on:
+      fastapi:
+        condition: service_healthy
+    environment:
+      FASTAPI_URL: http://fastapi:8000
+    restart: "no"
+    networks:
+      - lakehouse
+
+  # ─── Next.js Frontend (Dashboard + Forms) ───────────────────────────────────
   frontend:
     build:
       context: ./services/frontend
