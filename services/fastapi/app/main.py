@@ -19,9 +19,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Loan Services Data Lake API", lifespan=lifespan)
 
 # CORS — allow Next.js frontend
+cors_origins_str = os.getenv("CORS_ALLOWED_ORIGINS", "*")
+cors_origins = [origin.strip() for origin in cors_origins_str.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

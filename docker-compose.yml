@@ -215,7 +215,7 @@ services:
       nessie.catalog.secrets.minio.name: ${MINIO_ROOT_USER}
       nessie.catalog.secrets.minio.secret: ${MINIO_ROOT_PASSWORD}
       # ── JVM tuning: Quarkus default ~400 MB, now capped at 256 MB ──────────
-      JAVA_OPTS_APPEND: "-Xmx256m -Xms128m -XX:+UseG1GC"
+      JAVA_OPTS_APPEND: "-Xmx256m -Xms128m"
     ports:
       - "19120:19120"
     healthcheck:
@@ -324,6 +324,7 @@ services:
       APP_POSTGRES_DB: ${APP_POSTGRES_DB}
       APP_POSTGRES_USER: ${APP_POSTGRES_USER}
       APP_POSTGRES_PASSWORD: ${APP_POSTGRES_PASSWORD}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS}
     ports:
       - "8000:8000"
     healthcheck:
@@ -346,7 +347,7 @@ services:
       fastapi:
         condition: service_healthy
     environment:
-      FASTAPI_URL: http://fastapi:8000
+      FASTAPI_URL: ${FASTAPI_URL}
     restart: "no"
     networks:
       - lakehouse
@@ -357,14 +358,14 @@ services:
       context: ./services/frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
     container_name: frontend
     depends_on:
       fastapi:
         condition: service_healthy
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
-      API_URL: http://fastapi:8000
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL}
+      API_URL: ${API_URL}
     ports:
       - "3000:3000"
     networks:
