@@ -375,24 +375,22 @@ services:
     networks:
       - lakehouse
 
-  # ─── Streamlit (Analytics Dashboard) ───
-  streamlit:
+  # ─── Next.js Frontend (Dashboard + Forms) ───
+  frontend:
     build:
-      context: ./services/streamlit
+      context: ./services/frontend
       dockerfile: Dockerfile
-    container_name: streamlit
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    container_name: frontend
     depends_on:
       fastapi:
         condition: service_healthy
     environment:
-      FASTAPI_URL: ${FASTAPI_URL}
-      NESSIE_URI: ${NESSIE_URI}
-      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_REGION: ${AWS_REGION}
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      API_URL: http://fastapi:8000
     ports:
-      - "8501:8501"
+      - "3000:3000"
     networks:
       - lakehouse
 
