@@ -1,6 +1,7 @@
 import os
 import random
 import string
+from datetime import datetime
 from fastapi import APIRouter, Depends, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -55,7 +56,7 @@ async def create_customer(
     customer = Customer(
         customer_code=gen_customer_code(),
         full_name=full_name,
-        date_of_birth=date_of_birth,
+        date_of_birth=datetime.strptime(date_of_birth, "%Y-%m-%d").date(),
         gender=gender or None,
         pan_number=pan_number.upper(),
         aadhar_number=aadhar_number or None,

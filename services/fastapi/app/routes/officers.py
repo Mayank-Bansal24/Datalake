@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from fastapi import APIRouter, Depends, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -45,7 +46,7 @@ async def create_officer(
         phone=phone or None,
         designation=designation,
         branch_id=branch_id if branch_id else None,
-        joined_at=joined_at,
+        joined_at=datetime.strptime(joined_at, "%Y-%m-%d").date(),
     )
     db.add(officer)
     await db.commit()

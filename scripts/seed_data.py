@@ -15,7 +15,7 @@ import string
 import requests
 from datetime import date, timedelta
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = "http://127.0.0.1:8000"
 TIMEOUT  = 30
 
 
@@ -58,7 +58,7 @@ def rand_date(start: date, end: date) -> str:
 
 
 print("=" * 60)
-print("Loan Services Data Lake — Seed Script")
+print("Loan Services Data Lake -- Seed Script")
 print("=" * 60)
 
 # ─── 1. Wait for FastAPI ──────────────────────────────────────────────────
@@ -67,14 +67,14 @@ for i in range(30):
     try:
         r = requests.get(f"{BASE_URL}/health", timeout=5)
         if r.status_code == 200:
-            print("  ✓ FastAPI is ready")
+            print("  [OK] FastAPI is ready")
             break
     except Exception:
         pass
     time.sleep(2)
     print(f"  ... retrying ({i+1}/30)")
 else:
-    print("  ✗ FastAPI not reachable. Is docker-compose running?")
+    print("  [FAIL] FastAPI not reachable. Is docker-compose running?")
     sys.exit(1)
 
 # ─── 2. Branches ──────────────────────────────────────────────────────────
@@ -96,15 +96,16 @@ BRANCHES = [
 
 for b in BRANCHES:
     result = post("/branches", b)
-    print(f"  {'✓' if result['ok'] else '✗'} {b['branch_name']}")
+    status_label = "[OK]" if result["ok"] else "[FAIL]"
+    print(f"  {status_label} {b['branch_name']}")
 
 time.sleep(1)
 branches = get("/api/branches")
 if not branches:
-    print("  ✗ No branches created — cannot continue")
+    print("  [FAIL] No branches created -- cannot continue")
     sys.exit(1)
 branch_ids = [b["branch_id"] for b in branches]
-print(f"  → {len(branch_ids)} branches available")
+print(f"  -> {len(branch_ids)} branches available")
 
 # ─── 3. Loan Officers ─────────────────────────────────────────────────────
 print("\n[3/6] Creating loan officers ...")
@@ -129,11 +130,12 @@ for name, email, desig in OFFICERS_DATA:
         "branch_id": branch_id,
         "joined_at": rand_date(date(2018, 1, 1), date(2023, 12, 31)),
     })
-    print(f"  {'✓' if result['ok'] else '✗'} {name} ({desig})")
+    status_label = "[OK]" if result["ok"] else "[FAIL]"
+    print(f"  {status_label} {name} ({desig})")
 
 officers = get("/api/officers")
 officer_ids = [o["officer_id"] for o in officers] if officers else []
-print(f"  → {len(officer_ids)} officers available")
+print(f"  -> {len(officer_ids)} officers available")
 
 # ─── 4. Customers ─────────────────────────────────────────────────────────
 print("\n[4/6] Creating customers ...")
@@ -176,11 +178,12 @@ for name, email, dob, score, income, gender in CUSTOMERS:
         "kyc_status": random.choice(["verified", "verified", "pending"]),
         "branch_id": random.choice(branch_ids),
     })
-    print(f"  {'✓' if result['ok'] else '✗'} {name} (score: {score})")
+    status_label = "[OK]" if result["ok"] else "[FAIL]"
+    print(f"  {status_label} {name} (score: {score})")
 
 customers = get("/api/customers")
 customer_ids = [c["customer_id"] for c in customers] if customers else []
-print(f"  → {len(customer_ids)} customers available")
+print(f"  -> {len(customer_ids)} customers available")
 
 # ─── 5. Loan Applications ─────────────────────────────────────────────────
 print("\n[5/6] Creating loan applications ...")
@@ -214,7 +217,8 @@ for i, customer_id in enumerate(customer_ids[:10]):
         "tenure_months": tenure,
         "purpose": purpose,
     })
-    print(f"  {'✓' if result['ok'] else '✗'} {loan_type} ₹{amount:,} — {tenure}mo")
+    status_label = "[OK]" if result["ok"] else "[FAIL]"
+    print(f"  {status_label} {loan_type} Rs {amount:,} -- {tenure}mo")
 
     # Simulate some additional apps per customer
     if random.random() > 0.5:
@@ -231,7 +235,7 @@ for i, customer_id in enumerate(customer_ids[:10]):
 
 time.sleep(1)
 applications = get("/api/applications")
-print(f"  → {len(applications)} applications created")
+print(f"  -> {len(applications)} applications created")
 
 # Move some to different statuses
 for app in applications[:8]:
@@ -240,7 +244,7 @@ for app in applications[:8]:
         requests.post(f"{BASE_URL}/applications/{app['application_id']}/status",
                       data={"status": new_status}, timeout=TIMEOUT, allow_redirects=False)
 
-print(f"  → Status updates applied")
+print(f"  -> Status updates applied")
 
 # ─── 6. Accounts + EMIs ───────────────────────────────────────────────────
 print("\n[6/6] Creating loan accounts and EMI repayments ...")
@@ -271,7 +275,7 @@ for app in approved_apps[:5]:
     if not result["ok"]:
         continue
     accounts_created += 1
-    print(f"  ✓ Account: {loan_type} ₹{principal:,.0f} @ {rate}% | EMI ₹{emi:,.0f}")
+    print(f"  [OK] Account: {loan_type} Rs {principal:,.0f} @ {rate}% | EMI Rs {emi:,.0f}")
 
 # Load accounts and create EMI records
 time.sleep(1)
@@ -324,11 +328,11 @@ for account in accounts[:5]:
         if result["ok"]:
             emis_created += 1
 
-print(f"  ✓ {accounts_created} accounts | {emis_created} EMI records")
+print(f"  [OK] {accounts_created} accounts | {emis_created} EMI records")
 
 # ─── Summary ──────────────────────────────────────────────────────────────
 print("\n" + "=" * 60)
-print("✅ Seeding complete!")
+print("Seeding complete!")
 print("=" * 60)
 print(f"  Branches:     {len(branches)}")
 print(f"  Officers:     {len(officers)}")
@@ -338,7 +342,7 @@ print(f"  Accounts:     {accounts_created}")
 print(f"  EMI Records:  {emis_created}")
 print()
 print("CDC Pipeline will now propagate data:")
-print("  PostgreSQL → Debezium → Kafka → Spark (Bronze) → Silver → Gold")
+print("  PostgreSQL -> Debezium -> Kafka -> Spark (Bronze) -> Silver -> Gold")
 print()
 print("Access services:")
 print("  FastAPI:       http://localhost:8000")

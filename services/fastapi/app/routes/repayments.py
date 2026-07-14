@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from fastapi import APIRouter, Depends, Request, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -50,8 +51,8 @@ async def create_repayment(
         account_id=account_id,
         customer_id=customer_id,
         emi_number=int(emi_number),
-        due_date=due_date,
-        paid_date=paid_date if paid_date else None,
+        due_date=datetime.strptime(due_date, "%Y-%m-%d").date(),
+        paid_date=datetime.strptime(paid_date, "%Y-%m-%d").date() if paid_date else None,
         emi_amount=float(emi_amount),
         principal_component=float(principal_component) if principal_component else None,
         interest_component=float(interest_component) if interest_component else None,

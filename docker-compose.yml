@@ -102,7 +102,9 @@ services:
 
   # ─── Kafka Connect (with Debezium PostgreSQL connector) ───
   kafka-connect:
-    image: confluentinc/cp-kafka-connect:7.6.0
+    build:
+      context: ./services/connect
+      dockerfile: Dockerfile.connect
     container_name: kafka-connect
     depends_on:
       kafka:
@@ -210,6 +212,17 @@ services:
       quarkus.datasource.username: ${NESSIE_POSTGRES_USER}
       quarkus.datasource.password: ${NESSIE_POSTGRES_PASSWORD}
       quarkus.datasource.jdbc.url: jdbc:postgresql://postgres-nessie:5432/${NESSIE_POSTGRES_DB}
+      # Iceberg REST catalog warehouse configuration
+      nessie.catalog.default-warehouse: warehouse
+      nessie.catalog.warehouses.warehouse.location: s3://warehouse/
+      nessie.catalog.service.s3.default-options.endpoint: http://minio:9000
+      nessie.catalog.service.s3.default-options.path-style-access: "true"
+      nessie.catalog.service.s3.default-options.region: us-east-1
+      nessie.catalog.service.s3.default-options.auth-type: STATIC
+      nessie.catalog.service.s3.default-options.access-key: "urn:nessie-secret:quarkus:nessie.catalog.secrets.minio"
+      # Secret definition (name = access key ID, secret = secret access key)
+      nessie.catalog.secrets.minio.name: ${MINIO_ROOT_USER}
+      nessie.catalog.secrets.minio.secret: ${MINIO_ROOT_PASSWORD}
     ports:
       - "19120:19120"
     healthcheck:
@@ -253,8 +266,8 @@ services:
         condition: service_healthy
     environment:
       SPARK_MODE: worker
-      SPARK_WORKER_MEMORY: 2g
-      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 4g
+      SPARK_WORKER_CORES: 4
     networks:
       - lakehouse
 
@@ -275,13 +288,14 @@ services:
         condition: service_completed_successfully
     command: >
       /opt/spark/bin/spark-submit
-      --master spark://spark-master:7077
+      --master local[2]
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
       --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
       --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
       --conf spark.sql.catalog.nessie.type=rest
-      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
-      --conf spark.sql.catalog.nessie.warehouse=warehouse
+      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg
+      --conf spark.sql.catalog.nessie.prefix=main
+      --conf spark.sql.catalog.nessie.warehouse=s3://warehouse
       --conf spark.sql.catalog.nessie.s3.endpoint=http://minio:9000
       --conf spark.sql.catalog.nessie.s3.access-key-id=${MINIO_ROOT_USER}
       --conf spark.sql.catalog.nessie.s3.secret-access-key=${MINIO_ROOT_PASSWORD}
@@ -317,8 +331,9 @@ services:
       --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
       --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
       --conf spark.sql.catalog.nessie.type=rest
-      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
-      --conf spark.sql.catalog.nessie.warehouse=warehouse
+      --conf spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg
+      --conf spark.sql.catalog.nessie.prefix=main
+      --conf spark.sql.catalog.nessie.warehouse=s3://warehouse
       --conf spark.sql.catalog.nessie.s3.endpoint=http://minio:9000
       --conf spark.sql.catalog.nessie.s3.access-key-id=${MINIO_ROOT_USER}
       --conf spark.sql.catalog.nessie.s3.secret-access-key=${MINIO_ROOT_PASSWORD}
