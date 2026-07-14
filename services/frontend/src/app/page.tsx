@@ -73,7 +73,7 @@ export default function OverviewPage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">
           {/* Collection Efficiency */}
           <div className="card">
-            <h3 className="text-sm font-semibold text-slate-300 mb-4">Collection Efficiency</h3>
+            <h3 className="card-title">Collection Efficiency</h3>
             <div className="flex items-end gap-3 mb-3">
               <span className={`text-3xl font-bold ${collectionEff && collectionEff > 0.8 ? 'text-emerald-400' : collectionEff && collectionEff > 0.6 ? 'text-amber-400' : 'text-red-400'}`}>
                 {collectionEff !== null ? formatPct(collectionEff) : '—'}
@@ -98,7 +98,7 @@ export default function OverviewPage() {
 
           {/* NPA Summary */}
           <div className="card">
-            <h3 className="text-sm font-semibold text-slate-300 mb-4">NPA / Default Risk</h3>
+            <h3 className="card-title">NPA / Default Risk</h3>
             <div className="flex items-end gap-3 mb-3">
               <span className="text-3xl font-bold text-red-400">{portfolio.npa_count}</span>
               <span className="text-xs text-slate-500 mb-1">accounts in NPA</span>
@@ -121,7 +121,7 @@ export default function OverviewPage() {
 
           {/* Book Composition */}
           <div className="card">
-            <h3 className="text-sm font-semibold text-slate-300 mb-4">Book Composition</h3>
+            <h3 className="card-title">Book Composition</h3>
             <div className="space-y-3">
               {[
                 { label: 'Active', count: portfolio.active_loans, total: portfolio.total_loans, color: 'bg-emerald-500' },

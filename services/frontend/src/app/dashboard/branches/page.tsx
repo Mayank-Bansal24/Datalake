@@ -32,7 +32,7 @@ export default function BranchesPage() {
       {/* Top 5 Bar Chart */}
       {top5.length > 0 && (
         <div className="card mb-6">
-          <h3 className="text-sm font-semibold text-slate-300 mb-4">Top 5 Branches by Disbursement</h3>
+          <h3 className="card-title">Top 5 Branches by Disbursement</h3>
           <ResponsiveContainer width="100%" height={220}>
             <BarChart data={top5} margin={{ top: 0, right: 0, bottom: 0, left: 20 }}>
               <XAxis dataKey="branch_name" tick={{ fontSize: 11, fill: '#94a3b8' }} tickLine={false} axisLine={false} />
@@ -52,7 +52,7 @@ export default function BranchesPage() {
 
       {/* Table */}
       <div className="card">
-        <h3 className="text-sm font-semibold text-slate-300 mb-4">All Branches ({data.length})</h3>
+        <h3 className="card-title">All Branches ({data.length})</h3>
         <DataTable
           data={data}
           keyField="branch_id"

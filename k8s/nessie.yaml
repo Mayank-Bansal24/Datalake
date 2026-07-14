@@ -1,0 +1,125 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nessie
+  namespace: default
+spec:
+  ports:
+    - port: 19120
+      targetPort: 19120
+  selector:
+    app: nessie
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nessie
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nessie
+  template:
+    metadata:
+      labels:
+        app: nessie
+    spec:
+      containers:
+        - name: nessie
+          image: ghcr.io/projectnessie/nessie:0.99.0
+          env:
+            - name: nessie.version.store.type
+              value: "JDBC"
+            - name: quarkus.datasource.db-kind
+              value: "postgresql"
+            - name: quarkus.datasource.username
+              valueFrom:
+                secretKeyRef:
+                  name: datalake-secrets
+                  key: NESSIE_POSTGRES_USER
+            - name: quarkus.datasource.password
+              valueFrom:
+                secretKeyRef:
+                  name: datalake-secrets
+                  key: NESSIE_POSTGRES_PASSWORD
+            - name: quarkus.datasource.jdbc.url
+              value: "jdbc:postgresql://$(NESSIE_POSTGRES_HOST):$(NESSIE_POSTGRES_PORT)/$(NESSIE_POSTGRES_DB)"
+            - name: NESSIE_POSTGRES_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: NESSIE_POSTGRES_HOST
+            - name: NESSIE_POSTGRES_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: NESSIE_POSTGRES_PORT
+            - name: NESSIE_POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: NESSIE_POSTGRES_DB
+            
+            # Catalog S3 Warehouse Settings (Pointing to existing MinIO)
+            - name: nessie.catalog.default-warehouse
+              value: "warehouse"
+            - name: nessie.catalog.warehouses.warehouse.location
+              value: "s3://$(MINIO_BUCKET)/"
+            - name: nessie.catalog.service.s3.default-options.endpoint
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: MINIO_ENDPOINT
+            - name: MINIO_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: MINIO_BUCKET
+            - name: nessie.catalog.service.s3.default-options.path-style-access
+              value: "true"
+            - name: nessie.catalog.service.s3.default-options.region
+              valueFrom:
+                configMapKeyRef:
+                  name: datalake-config
+                  key: AWS_REGION
+            - name: nessie.catalog.service.s3.default-options.auth-type
+              value: "STATIC"
+            - name: nessie.catalog.service.s3.default-options.access-key
+              value: "urn:nessie-secret:quarkus:nessie.catalog.secrets.minio"
+            - name: nessie.catalog.secrets.minio.name
+              valueFrom:
+                secretKeyRef:
+                  name: datalake-secrets
+                  key: MINIO_ROOT_USER
+            - name: nessie.catalog.secrets.minio.secret
+              valueFrom:
+                secretKeyRef:
+                  name: datalake-secrets
+                  key: MINIO_ROOT_PASSWORD
+            
+            # Heap memory optimization matching docker-compose
+            - name: JAVA_OPTS_APPEND
+              value: "-Xmx256m -Xms128m"
+          ports:
+            - containerPort: 19120
+              name: http
+          resources:
+            limits:
+              cpu: "500m"
+              memory: 384Mi
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /api/v2/config
+              port: 19120
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v2/config
+              port: 19120
+            initialDelaySeconds: 40
+            periodSeconds: 20

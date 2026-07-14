@@ -77,8 +77,8 @@ export function PageHeader({ title, subtitle, children }: { title: string; subti
   return (
     <div className="flex items-start justify-between mb-6">
       <div>
-        <h1 className="text-2xl font-bold text-white tracking-tight">{title}</h1>
-        {subtitle && <p className="text-slate-400 text-sm mt-1">{subtitle}</p>}
+        <h1 className="text-3xl font-extrabold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-white via-slate-200 to-slate-400">{title}</h1>
+        {subtitle && <p className="text-slate-400 text-xs font-medium tracking-wide mt-1.5">{subtitle}</p>}
       </div>
       {children}
     </div>
