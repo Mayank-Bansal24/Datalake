@@ -12,7 +12,7 @@ interface AppForm {
 }
 
 const LOAN_TYPES = ['home_loan', 'personal_loan', 'business_loan', 'education_loan', 'vehicle_loan']
-const STATUSES = ['pending', 'under_review', 'approved', 'rejected', 'disbursed']
+const STATUSES = ['applied', 'pending', 'under_review', 'approved', 'rejected', 'disbursed']
 
 export default function ApplicationFormPage() {
   const [branches, setBranches] = useState<Branch[]>([])

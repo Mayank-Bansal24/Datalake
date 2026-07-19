@@ -1,7 +1,10 @@
 'use client'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { useForm } from 'react-hook-form'
-import { getBranches, getCustomers, getAccounts, getApplications, createAccount, type Branch, type Customer, type LoanAccount, type LoanApplication, formatINR, loanTypeLabel } from '@/lib/api'
+import {
+  getBranches, getCustomers, getAccounts, getApplications, createAccount,
+  type Branch, type Customer, type LoanAccount, type LoanApplication, formatINR, loanTypeLabel
+} from '@/lib/api'
 import DataTable from '@/components/DataTable'
 import { useToast, PageHeader } from '@/components/ui'
 
@@ -13,6 +16,22 @@ interface AccountForm {
 
 const LOAN_TYPES = ['home_loan', 'personal_loan', 'business_loan', 'education_loan', 'vehicle_loan']
 
+/** Standard EMI formula: P × r × (1+r)^n / ((1+r)^n - 1) */
+function calcEMI(principal: number, annualRate: number, months: number): number {
+  if (!principal || !annualRate || !months) return 0
+  const r = annualRate / 12 / 100
+  const n = months
+  return Math.round((principal * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1))
+}
+
+/** Add N months to a date string, return yyyy-MM-dd */
+function addMonths(dateStr: string, months: number): string {
+  if (!dateStr || !months) return ''
+  const d = new Date(dateStr)
+  d.setMonth(d.getMonth() + months)
+  return d.toISOString().split('T')[0]
+}
+
 export default function AccountFormPage() {
   const [branches, setBranches] = useState<Branch[]>([])
   const [customers, setCustomers] = useState<Customer[]>([])
@@ -21,20 +40,26 @@ export default function AccountFormPage() {
   const [selectedApp, setSelectedApp] = useState<LoanApplication | null>(null)
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
 
-  const { register, handleSubmit, reset, watch, setValue, formState: { isSubmitting } } = useForm<AccountForm>({ defaultValues: { status: 'active' } })
+  const { register, handleSubmit, reset, watch, setValue, formState: { isSubmitting } } =
+    useForm<AccountForm>({ defaultValues: { status: 'active' } })
   const { showToast, ToastUI } = useToast()
 
-  const watchedApp = watch('application_id')
-  const watchedCustomer = watch('customer_id')
+  const watchedApp        = watch('application_id')
+  const watchedCustomer   = watch('customer_id')
+  const watchedPrincipal  = watch('principal_amount')
+  const watchedRate       = watch('interest_rate')
+  const watchedTenure     = watch('tenure_months')
+  const watchedDisbursed  = watch('disbursed_at')
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     const [b, c, a, apps] = await Promise.all([getBranches(), getCustomers(), getAccounts(), getApplications()])
     setBranches(b); setCustomers(c); setAccounts(a)
-    // Only show approved/disbursed applications that don't have an account yet
+    // FIX Bug 1: show all applications that don't yet have an account (any status)
     const accountedAppIds = new Set(a.map(acc => acc.application_id).filter(Boolean))
-    setApplications(apps.filter(ap => ['approved', 'disbursed'].includes(ap.status) && !accountedAppIds.has(ap.application_id)))
-  }
-  useEffect(() => { loadData() }, [])
+    setApplications(apps.filter(ap => !accountedAppIds.has(ap.application_id)))
+  }, [])
+
+  useEffect(() => { loadData() }, [loadData])
 
   // Autofill from application
   useEffect(() => {
@@ -48,19 +73,31 @@ export default function AccountFormPage() {
       setValue('principal_amount', app.amount_requested)
       setValue('tenure_months', app.tenure_months)
     }
-  }, [watchedApp, applications])
+  }, [watchedApp, applications, setValue])
 
   // Autofill customer details
   useEffect(() => {
     if (!watchedCustomer) { setSelectedCustomer(null); return }
-    const cust = customers.find(c => c.customer_id === watchedCustomer) || null
-    setSelectedCustomer(cust)
+    setSelectedCustomer(customers.find(c => c.customer_id === watchedCustomer) || null)
   }, [watchedCustomer, customers])
+
+  // FIX Bug 2: Auto-calculate EMI when principal, rate, or tenure change
+  useEffect(() => {
+    const emi = calcEMI(Number(watchedPrincipal), Number(watchedRate), Number(watchedTenure))
+    if (emi > 0) setValue('emi_amount', emi)
+  }, [watchedPrincipal, watchedRate, watchedTenure, setValue])
+
+  // FIX Bug 3: Auto-compute maturity date from disbursed_at + tenure_months
+  useEffect(() => {
+    const maturity = addMonths(watchedDisbursed, Number(watchedTenure))
+    if (maturity) setValue('maturity_date', maturity)
+  }, [watchedDisbursed, watchedTenure, setValue])
 
   const onSubmit = async (data: AccountForm) => {
     try {
       await createAccount({
         ...data,
+        application_id: data.application_id || null,
         principal_amount: Number(data.principal_amount), interest_rate: Number(data.interest_rate),
         tenure_months: Number(data.tenure_months), emi_amount: Number(data.emi_amount)
       })
@@ -71,21 +108,24 @@ export default function AccountFormPage() {
 
   return (
     <div className="p-8">
-      <PageHeader title="Create Loan Account" subtitle="Disburse a loan by linking to an approved application" />
+      <PageHeader title="Create Loan Account" subtitle="Disburse a loan — EMI and maturity date are calculated automatically" />
       {ToastUI}
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
         <div className="xl:col-span-2 space-y-4">
           {/* Application Autofill */}
           <div className="card">
-            <h3 className="text-sm font-semibold text-slate-300 mb-4">Step 1 — Link to Application</h3>
+            <h3 className="text-sm font-semibold text-slate-300 mb-4">Step 1 — Link to Application (Optional)</h3>
             <select className="form-input" {...register('application_id')}>
-              <option value="">Select Approved Application (optional)</option>
+              <option value="">Select Application (optional)</option>
               {applications.map(a => (
                 <option key={a.application_id} value={a.application_id}>
-                  {a.application_number} — {loanTypeLabel[a.loan_type] || a.loan_type} — {formatINR(a.amount_requested)}
+                  {a.application_number} — {a.customer_name || 'Customer'} — {loanTypeLabel[a.loan_type] || a.loan_type} — {formatINR(a.amount_requested)} [{a.status}]
                 </option>
               ))}
             </select>
+            {applications.length === 0 && (
+              <p className="text-xs text-slate-500 mt-2">No unlinked applications. You can still create an account manually below.</p>
+            )}
             {selectedApp && (
               <div className="mt-3 p-3 bg-emerald-950/30 border border-emerald-500/20 rounded-lg space-y-1 text-xs">
                 <p className="text-emerald-400 font-medium mb-1">✓ Auto-filled from application</p>
@@ -105,7 +145,7 @@ export default function AccountFormPage() {
                 <label className="form-label">Customer *</label>
                 <select className="form-input" {...register('customer_id', { required: true })}>
                   <option value="">Select Customer</option>
-                  {customers.map(c => <option key={c.customer_id} value={c.customer_id}>{c.full_name}</option>)}
+                  {customers.map(c => <option key={c.customer_id} value={c.customer_id}>{c.full_name} ({c.customer_code})</option>)}
                 </select>
                 {selectedCustomer && (
                   <div className="mt-2 p-2 bg-white/[0.03] rounded text-xs flex gap-4">
@@ -148,19 +188,23 @@ export default function AccountFormPage() {
                   <input type="number" className="form-input" placeholder="60" {...register('tenure_months', { required: true })} />
                 </div>
                 <div>
-                  <label className="form-label">EMI Amount (₹) *</label>
-                  <input type="number" className="form-input" placeholder="10750" {...register('emi_amount', { required: true })} />
+                  <label className="form-label">EMI Amount (₹)</label>
+                  <input type="number" className="form-input" placeholder="Auto-calculated" {...register('emi_amount')} />
+                  <p className="text-xs text-slate-500 mt-1">Auto-calculated from principal × rate × tenure</p>
                 </div>
                 <div>
                   <label className="form-label">Disbursed On *</label>
                   <input type="date" className="form-input" {...register('disbursed_at', { required: true })} />
                 </div>
                 <div>
-                  <label className="form-label">Maturity Date *</label>
-                  <input type="date" className="form-input" {...register('maturity_date', { required: true })} />
+                  <label className="form-label">Maturity Date</label>
+                  <input type="date" className="form-input" {...register('maturity_date')} />
+                  <p className="text-xs text-slate-500 mt-1">Auto-filled from disbursed date + tenure</p>
                 </div>
               </div>
-              <button type="submit" disabled={isSubmitting} className="btn-primary w-full">{isSubmitting ? 'Creating...' : 'Create Account'}</button>
+              <button type="submit" disabled={isSubmitting} className="btn-primary w-full">
+                {isSubmitting ? 'Creating...' : 'Create Account'}
+              </button>
             </form>
           </div>
         </div>
@@ -173,6 +217,7 @@ export default function AccountFormPage() {
               { key: 'customer_name', header: 'Customer', render: r => <span className="font-medium">{r.customer_name as string || '—'}</span> },
               { key: 'loan_type', header: 'Type', render: r => loanTypeLabel[r.loan_type as string] || String(r.loan_type) },
               { key: 'principal_amount', header: 'Principal', align: 'right', render: r => formatINR(r.principal_amount as number) },
+              { key: 'interest_rate', header: 'Rate', align: 'right', render: r => `${r.interest_rate}%` },
               { key: 'emi_amount', header: 'EMI', align: 'right', render: r => r.emi_amount ? formatINR(r.emi_amount as number) : '—' },
               { key: 'status', header: 'Status', render: r => {
                 const s = r.status as string

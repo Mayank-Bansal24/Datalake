@@ -29,7 +29,8 @@ data:
   NESSIE_API_URI: http://nessie:19120/api/v2
   
   # Spark Configuration
-  ETL_INTERVAL_SECONDS: "30"
+  ETL_POLL_INTERVAL_SECONDS: "10"
+  ETL_MAX_IDLE_SECONDS: "300"
   
   # FastAPI / API Configuration
   FASTAPI_URL: http://fastapi:8000

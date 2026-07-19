@@ -1,8 +1,13 @@
 """
-run_pipeline.py — ETL orchestrator: Bronze → Silver → Gold in a continuous loop.
+run_pipeline.py — ETL orchestrator: Bronze → Silver → Gold.
 
-Initializes all tables on startup, then runs the full ETL pipeline every
-ETL_INTERVAL_SECONDS seconds (default: 30).
+Event-driven trigger: instead of sleeping a fixed interval, the loop
+watches Iceberg Bronze table snapshot IDs. When kafka-to-bronze writes
+new CDC data, the snapshot IDs change. The pipeline detects this and
+processes the new batch immediately.
+
+Fallback: if no new Bronze data arrives for ETL_MAX_IDLE_SECONDS
+(default: 300), the pipeline runs anyway to catch any drift.
 """
 
 import logging
@@ -21,33 +26,86 @@ logging.basicConfig(
 )
 logger = logging.getLogger("run_pipeline")
 
-ETL_INTERVAL = int(os.getenv("ETL_INTERVAL_SECONDS", "30"))
+# ── Config ────────────────────────────────────────────────────────────────────
+POLL_INTERVAL    = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "10"))   # how often to check snapshots
+ETL_MAX_IDLE     = int(os.getenv("ETL_MAX_IDLE_SECONDS", "300"))       # force-run even if no new data
+
+BRONZE_TABLES = [
+    "nessie.bronze.cdc_branches",
+    "nessie.bronze.cdc_customers",
+    "nessie.bronze.cdc_loan_officers",
+    "nessie.bronze.cdc_loan_applications",
+    "nessie.bronze.cdc_loan_accounts",
+    "nessie.bronze.cdc_emi_repayments",
+]
 
 
-def get_row_counts(spark: SparkSession) -> None:
-    """Log row counts for all Iceberg layers."""
-    tables = [
-        # Bronze
-        "nessie.bronze.cdc_branches", "nessie.bronze.cdc_customers",
-        "nessie.bronze.cdc_loan_officers", "nessie.bronze.cdc_loan_applications",
-        "nessie.bronze.cdc_loan_accounts", "nessie.bronze.cdc_emi_repayments",
-        # Silver
+# ── Snapshot fingerprint ──────────────────────────────────────────────────────
+
+def get_snapshot_fingerprint(spark: SparkSession) -> dict:
+    """
+    Return a dict of {table_name: current_snapshot_id}.
+    Snapshot ID changes whenever new data is appended to a table.
+    Uses Iceberg metadata — no full table scan needed.
+    """
+    fingerprint = {}
+    for table in BRONZE_TABLES:
+        try:
+            # iceberg_snapshots() returns metadata only — very cheap
+            rows = spark.sql(
+                f"SELECT snapshot_id FROM {table}.snapshots ORDER BY committed_at DESC LIMIT 1"
+            ).collect()
+            fingerprint[table] = rows[0]["snapshot_id"] if rows else None
+        except Exception:
+            fingerprint[table] = None
+    return fingerprint
+
+
+def has_new_data(old: dict, new: dict) -> bool:
+    """Return True if any Bronze table has a new snapshot since last ETL run."""
+    for table in BRONZE_TABLES:
+        if old.get(table) != new.get(table):
+            logger.info("New data detected in %s (snapshot changed)", table)
+            return True
+    return False
+
+
+# ── Row count logger ──────────────────────────────────────────────────────────
+
+def log_row_counts(spark: SparkSession) -> None:
+    all_tables = BRONZE_TABLES + [
         "nessie.silver.branches", "nessie.silver.customers",
         "nessie.silver.loan_officers", "nessie.silver.loan_applications",
         "nessie.silver.loan_accounts", "nessie.silver.emi_repayments",
-        # Gold
         "nessie.gold.portfolio_summary", "nessie.gold.branch_performance",
         "nessie.gold.application_funnel", "nessie.gold.repayment_health",
         "nessie.gold.customer_credit_profile", "nessie.gold.monthly_disbursements",
     ]
     logger.info("─── Row counts ───")
-    for t in tables:
+    for t in all_tables:
         try:
             count = spark.table(t).count()
             logger.info("  %-50s %d", t, count)
         except Exception:
             logger.info("  %-50s (not yet available)", t)
 
+
+# ── ETL run ───────────────────────────────────────────────────────────────────
+
+def run_etl(spark: SparkSession, cycle: int) -> None:
+    logger.info("════ Cycle %d — Bronze → Silver → Gold ════", cycle)
+    try:
+        bronze_to_silver(spark)
+    except Exception as e:
+        logger.error("bronze_to_silver failed: %s", e)
+    try:
+        silver_to_gold(spark)
+    except Exception as e:
+        logger.error("silver_to_gold failed: %s", e)
+    log_row_counts(spark)
+
+
+# ── Main loop ─────────────────────────────────────────────────────────────────
 
 def main() -> None:
     spark = (
@@ -57,26 +115,37 @@ def main() -> None:
     )
     spark.sparkContext.setLogLevel("WARN")
 
-    logger.info("ETL Pipeline starting. Interval: %ds", ETL_INTERVAL)
+    logger.info("ETL Pipeline starting (event-driven mode)")
+    logger.info("  Poll interval : %ds (snapshot check)", POLL_INTERVAL)
+    logger.info("  Max idle      : %ds (force-run fallback)", ETL_MAX_IDLE)
+
     logger.info("Initializing schema ...")
     init_tables(spark)
 
+    last_fingerprint: dict = {}
+    last_etl_time: float = 0.0
     cycle = 0
-    while True:
-        cycle += 1
-        logger.info("════ Cycle %d ════", cycle)
-        try:
-            bronze_to_silver(spark)
-        except Exception as e:
-            logger.error("bronze_to_silver failed: %s", e)
-        try:
-            silver_to_gold(spark)
-        except Exception as e:
-            logger.error("silver_to_gold failed: %s", e)
 
-        get_row_counts(spark)
-        logger.info("Sleeping %ds ...", ETL_INTERVAL)
-        time.sleep(ETL_INTERVAL)
+    while True:
+        now = time.monotonic()
+        current_fingerprint = get_snapshot_fingerprint(spark)
+
+        new_data   = has_new_data(last_fingerprint, current_fingerprint)
+        idle_too_long = (now - last_etl_time) >= ETL_MAX_IDLE
+
+        if new_data or idle_too_long:
+            if idle_too_long and not new_data:
+                logger.info("No new Bronze data for %ds — running ETL anyway (idle fallback)", ETL_MAX_IDLE)
+
+            cycle += 1
+            run_etl(spark, cycle)
+            last_fingerprint = current_fingerprint
+            last_etl_time = time.monotonic()
+        else:
+            remaining = int(ETL_MAX_IDLE - (now - last_etl_time))
+            logger.debug("No new data. Next forced run in ~%ds. Polling again in %ds.", remaining, POLL_INTERVAL)
+
+        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":

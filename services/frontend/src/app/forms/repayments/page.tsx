@@ -1,8 +1,28 @@
 'use client'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback } from 'react'
 import { useForm } from 'react-hook-form'
 import { getAccounts, getCustomers, createRepayment, type LoanAccount, type Customer, formatINR, loanTypeLabel } from '@/lib/api'
 import { useToast, PageHeader } from '@/components/ui'
+
+/** Next EMI due date = disbursed_at + emiNumber months */
+function calcDueDate(disbursedAt: string | undefined, emiNumber: number): string {
+  if (!disbursedAt || !emiNumber) return ''
+  const d = new Date(disbursedAt)
+  d.setMonth(d.getMonth() + emiNumber)
+  return d.toISOString().split('T')[0]
+}
+
+/** Reducing balance split: returns { principal, interest } for EMI number n */
+function calcComponents(principal: number, annualRate: number, emiAmount: number, emiNumber: number) {
+  if (!principal || !annualRate || !emiAmount || !emiNumber) return { principal: 0, interest: 0 }
+  const r = annualRate / 12 / 100
+  // Outstanding at start of period n: P * (1+r)^(n-1) - EMI * ((1+r)^(n-1) - 1) / r
+  const pow = Math.pow(1 + r, emiNumber - 1)
+  const outstanding = principal * pow - emiAmount * (pow - 1) / r
+  const interestPart = Math.round(outstanding * r)
+  const principalPart = Math.round(emiAmount - interestPart)
+  return { principal: Math.max(0, principalPart), interest: Math.max(0, interestPart) }
+}
 
 interface RepaymentForm {
   account_id: string; customer_id: string; emi_number: number
@@ -26,43 +46,66 @@ export default function RepaymentFormPage() {
   })
   const { showToast, ToastUI } = useToast()
 
-  const watchedAccount = watch('account_id')
-  const watchedEmi = watch('emi_amount')
-  const watchedPenalty = watch('penalty_amount')
+  const watchedAccount  = watch('account_id')
+  const watchedEmiNum   = watch('emi_number')
+  const watchedEmi      = watch('emi_amount')
+  const watchedPenalty  = watch('penalty_amount')
+  const watchedCustomer = watch('customer_id')
 
-  useEffect(() => {
-    Promise.all([getAccounts(), getCustomers()]).then(([a, c]) => {
-      setAccounts(a.filter(x => x.status === 'active'))
-      setCustomers(c)
-    }).catch(() => {})
+  const loadData = useCallback(async () => {
+    const [a, c] = await Promise.all([getAccounts(), getCustomers()])
+    setAccounts(a.filter(x => x.status === 'active'))
+    setCustomers(c)
   }, [])
 
-  // Autofill from account
+  useEffect(() => { loadData() }, [loadData])
+
+  // Autofill from account — also auto-set next EMI number
   useEffect(() => {
     if (!watchedAccount) { setSelectedAccount(null); return }
     const acc = accounts.find(a => a.account_id === watchedAccount) || null
     setSelectedAccount(acc)
     if (acc) {
       setValue('customer_id', acc.customer_id)
-      if (acc.emi_amount) {
-        setValue('emi_amount', acc.emi_amount)
-        setValue('total_paid', acc.emi_amount)
-      }
+      if (acc.emi_amount) setValue('emi_amount', acc.emi_amount)
+      // Auto-set EMI number to 1 (user can adjust; backend could also compute max+1)
+      setValue('emi_number', 1)
     }
-  }, [watchedAccount, accounts])
+  }, [watchedAccount, accounts, setValue])
 
   // Autofill customer
   useEffect(() => {
-    if (!watch('customer_id')) { setSelectedCustomer(null); return }
-    setSelectedCustomer(customers.find(c => c.customer_id === watch('customer_id')) || null)
-  }, [watch('customer_id'), customers])
+    if (!watchedCustomer) { setSelectedCustomer(null); return }
+    setSelectedCustomer(customers.find(c => c.customer_id === watchedCustomer) || null)
+  }, [watchedCustomer, customers])
 
-  // Auto-update total paid
+  // Auto-compute due date from disbursed_at + emi_number
+  useEffect(() => {
+    if (selectedAccount?.disbursed_at && watchedEmiNum) {
+      const due = calcDueDate(selectedAccount.disbursed_at, Number(watchedEmiNum))
+      if (due) setValue('due_date', due)
+    }
+  }, [watchedEmiNum, selectedAccount, setValue])
+
+  // Auto-compute principal/interest split using reducing balance
+  useEffect(() => {
+    if (!selectedAccount || !watchedEmiNum) return
+    const { principal, interest } = calcComponents(
+      selectedAccount.principal_amount,
+      selectedAccount.interest_rate,
+      Number(watchedEmi) || selectedAccount.emi_amount || 0,
+      Number(watchedEmiNum)
+    )
+    if (principal > 0) setValue('principal_component', principal)
+    if (interest > 0) setValue('interest_component', interest)
+  }, [watchedEmiNum, watchedEmi, selectedAccount, setValue])
+
+  // Auto-update total paid = EMI + penalty
   useEffect(() => {
     const emi = Number(watchedEmi) || 0
     const penalty = Number(watchedPenalty) || 0
     if (emi > 0) setValue('total_paid', emi + penalty)
-  }, [watchedEmi, watchedPenalty])
+  }, [watchedEmi, watchedPenalty, setValue])
 
   const onSubmit = async (data: RepaymentForm) => {
     try {
