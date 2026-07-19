@@ -6,3 +6,5 @@ sqlalchemy[asyncio]==2.0.31
 asyncpg==0.29.0
 aiohttp==3.9.5
 python-dateutil==2.9.0
+pyiceberg[pyarrow,s3fs]==0.7.1
+pyarrow==17.0.0

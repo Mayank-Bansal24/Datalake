@@ -2,11 +2,12 @@ from contextlib import asynccontextmanager
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, func, text
+from sqlalchemy import select, func
 
 from .database import AsyncSessionLocal
 from .models import Customer, LoanApplication, LoanAccount, EmiRepayment, Branch, LoanOfficer
 from .routes.api_json import router as api_json_router
+from .iceberg_reader import read_table
 
 APP_DIR = os.path.dirname(__file__)
 
@@ -79,174 +80,44 @@ async def stats():
             }
 
 
-# ── Gold Layer endpoints (read from PostgreSQL, mirrors Iceberg Gold) ─────────
+# ── Gold Layer endpoints (read from Iceberg Gold tables via PyIceberg) ────────
+# Same approach the original Streamlit frontend used — connect to Nessie REST
+# catalog, scan the latest snapshot, return as JSON.
+# Falls back to [] gracefully if Spark hasn't populated the table yet.
 
 @app.get("/api/iceberg/portfolio")
 async def iceberg_portfolio():
-    """Portfolio summary — mirrors gold.portfolio_summary"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    COUNT(*) AS total_loans,
-                    SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active_loans,
-                    SUM(CASE WHEN status='closed' THEN 1 ELSE 0 END) AS closed_loans,
-                    SUM(CASE WHEN status IN ('defaulted','npa') THEN 1 ELSE 0 END) AS defaulted_loans,
-                    COALESCE(SUM(principal_amount),0) AS total_principal,
-                    COALESCE(SUM(outstanding_balance),0) AS total_outstanding,
-                    COALESCE(SUM(principal_amount - outstanding_balance),0) AS total_collected,
-                    COALESCE(AVG(interest_rate),0) AS avg_interest_rate,
-                    SUM(CASE WHEN status='npa' THEN 1 ELSE 0 END) AS npa_count,
-                    COALESCE(SUM(CASE WHEN status='npa' THEN outstanding_balance ELSE 0 END),0) AS npa_amount
-                FROM loan_accounts
-            """))
-            row = r.mappings().first()
-            return dict(row) if row else {}
-        except Exception as e:
-            return {"error": str(e)}
+    """Portfolio summary — reads from gold.portfolio_summary in Iceberg."""
+    rows = read_table("gold.portfolio_summary")
+    return rows[0] if rows else {"source": "not_ready"}
 
 
 @app.get("/api/iceberg/branch-performance")
 async def iceberg_branch_performance():
-    """Branch KPIs — mirrors gold.branch_performance"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    b.branch_id, b.branch_name, b.city, b.region,
-                    COUNT(DISTINCT la.application_id) AS total_applications,
-                    COUNT(DISTINCT CASE WHEN la.status IN ('approved','disbursed') THEN la.application_id END) AS approved_count,
-                    COUNT(DISTINCT CASE WHEN la.status='rejected' THEN la.application_id END) AS rejected_count,
-                    COUNT(DISTINCT CASE WHEN acc.status='active' THEN acc.account_id END) AS active_loans,
-                    COALESCE(SUM(acc.principal_amount),0) AS total_disbursed,
-                    COALESCE(SUM(acc.outstanding_balance),0) AS outstanding_balance,
-                    CASE WHEN COALESCE(SUM(acc.principal_amount),0)>0
-                         THEN COALESCE(SUM(acc.principal_amount - acc.outstanding_balance),0) / COALESCE(SUM(acc.principal_amount),1)
-                         ELSE 0 END AS collection_efficiency,
-                    COUNT(DISTINCT CASE WHEN acc.status='npa' THEN acc.account_id END) AS npa_count
-                FROM branches b
-                LEFT JOIN loan_applications la ON la.branch_id=b.branch_id
-                LEFT JOIN loan_accounts acc ON acc.branch_id=b.branch_id
-                GROUP BY b.branch_id, b.branch_name, b.city, b.region
-                ORDER BY total_disbursed DESC
-            """))
-            return [dict(row) for row in r.mappings().all()]
-        except Exception as e:
-            return {"error": str(e)}
+    """Branch KPIs — reads from gold.branch_performance in Iceberg."""
+    return read_table("gold.branch_performance") or [{"source": "not_ready"}]
 
 
 @app.get("/api/iceberg/application-funnel")
 async def iceberg_application_funnel():
-    """Loan application funnel by type — mirrors gold.application_funnel"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    loan_type,
-                    COUNT(*) AS applied_count,
-                    COUNT(CASE WHEN status='under_review' THEN 1 END) AS under_review_count,
-                    COUNT(CASE WHEN status IN ('approved','disbursed') THEN 1 END) AS approved_count,
-                    COUNT(CASE WHEN status='rejected' THEN 1 END) AS rejected_count,
-                    COUNT(CASE WHEN status='disbursed' THEN 1 END) AS disbursed_count,
-                    COUNT(CASE WHEN status='active' THEN 1 END) AS active_count,
-                    COUNT(CASE WHEN status='closed' THEN 1 END) AS closed_count,
-                    COUNT(CASE WHEN status='defaulted' THEN 1 END) AS defaulted_count,
-                    CASE WHEN COUNT(*)>0
-                         THEN COUNT(CASE WHEN status IN ('approved','disbursed') THEN 1 END)::float/COUNT(*)
-                         ELSE 0 END AS approval_rate,
-                    CASE WHEN COUNT(*)>0
-                         THEN COUNT(CASE WHEN status='disbursed' THEN 1 END)::float/COUNT(*)
-                         ELSE 0 END AS disbursement_rate
-                FROM loan_applications
-                GROUP BY loan_type
-                ORDER BY applied_count DESC
-            """))
-            return [dict(row) for row in r.mappings().all()]
-        except Exception as e:
-            return {"error": str(e)}
+    """Application funnel by loan type — reads from gold.application_funnel in Iceberg."""
+    return read_table("gold.application_funnel") or [{"source": "not_ready"}]
 
 
 @app.get("/api/iceberg/repayment-health")
 async def iceberg_repayment_health():
-    """EMI repayment health by loan type — mirrors gold.repayment_health"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    acc.loan_type,
-                    COUNT(e.repayment_id) AS total_emis,
-                    COUNT(CASE WHEN e.status='paid' AND e.days_overdue=0 THEN 1 END) AS on_time_count,
-                    COUNT(CASE WHEN e.status='late' OR (e.status='paid' AND e.days_overdue>0) THEN 1 END) AS late_count,
-                    COUNT(CASE WHEN e.status='defaulted' THEN 1 END) AS defaulted_count,
-                    COUNT(CASE WHEN e.status='paid' AND e.total_paid > e.emi_amount THEN 1 END) AS prepaid_count,
-                    CASE WHEN COUNT(e.repayment_id)>0
-                         THEN COUNT(CASE WHEN e.status='paid' AND e.days_overdue=0 THEN 1 END)::float/COUNT(e.repayment_id)
-                         ELSE 0 END AS on_time_rate,
-                    CASE WHEN COUNT(e.repayment_id)>0
-                         THEN COUNT(CASE WHEN e.status='defaulted' THEN 1 END)::float/COUNT(e.repayment_id)
-                         ELSE 0 END AS default_rate,
-                    COALESCE(SUM(e.penalty_amount),0) AS total_penalty,
-                    COALESCE(AVG(CASE WHEN e.days_overdue>0 THEN e.days_overdue END),0) AS avg_days_overdue
-                FROM emi_repayments e
-                JOIN loan_accounts acc ON acc.account_id=e.account_id
-                GROUP BY acc.loan_type
-                ORDER BY total_emis DESC
-            """))
-            return [dict(row) for row in r.mappings().all()]
-        except Exception as e:
-            return {"error": str(e)}
+    """Repayment health — reads from gold.repayment_health in Iceberg."""
+    return read_table("gold.repayment_health") or [{"source": "not_ready"}]
 
 
 @app.get("/api/iceberg/customer-credit-profile")
 async def iceberg_customer_credit_profile():
-    """Customer segmentation by credit band — mirrors gold.customer_credit_profile"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    CASE
-                        WHEN c.credit_score >= 750 THEN 'EXCELLENT'
-                        WHEN c.credit_score >= 700 THEN 'GOOD'
-                        WHEN c.credit_score >= 650 THEN 'FAIR'
-                        WHEN c.credit_score >= 600 THEN 'POOR'
-                        ELSE 'VERY_POOR'
-                    END AS credit_band,
-                    COUNT(DISTINCT c.customer_id) AS customer_count,
-                    COALESCE(AVG(c.annual_income),0) AS avg_income,
-                    COALESCE(SUM(acc.principal_amount),0) AS total_loan_amount,
-                    COALESCE(AVG(acc.principal_amount),0) AS avg_loan_amount,
-                    CASE WHEN COUNT(DISTINCT acc.account_id)>0
-                         THEN COUNT(DISTINCT CASE WHEN acc.status IN ('defaulted','npa') THEN acc.account_id END)::float
-                              / COUNT(DISTINCT acc.account_id)
-                         ELSE 0 END AS default_rate
-                FROM customers c
-                LEFT JOIN loan_accounts acc ON acc.customer_id=c.customer_id
-                GROUP BY credit_band
-                ORDER BY MIN(c.credit_score) DESC
-            """))
-            return [dict(row) for row in r.mappings().all()]
-        except Exception as e:
-            return {"error": str(e)}
+    """Credit profile segmentation — reads from gold.customer_credit_profile in Iceberg."""
+    return read_table("gold.customer_credit_profile") or [{"source": "not_ready"}]
 
 
 @app.get("/api/iceberg/monthly-disbursements")
 async def iceberg_monthly_disbursements():
-    """Monthly disbursement trends by loan type — mirrors gold.monthly_disbursements"""
-    async with AsyncSessionLocal() as db:
-        try:
-            r = await db.execute(text("""
-                SELECT
-                    TO_CHAR(disbursed_at, 'YYYY-MM') AS month,
-                    loan_type,
-                    COUNT(*) AS disbursement_count,
-                    COALESCE(SUM(principal_amount),0) AS total_amount,
-                    COALESCE(AVG(principal_amount),0) AS avg_amount
-                FROM loan_accounts
-                WHERE disbursed_at IS NOT NULL
-                GROUP BY TO_CHAR(disbursed_at, 'YYYY-MM'), loan_type
-                ORDER BY month DESC, total_amount DESC
-            """))
-            return [dict(row) for row in r.mappings().all()]
-        except Exception as e:
-            return {"error": str(e)}
+    """Monthly disbursement trends — reads from gold.monthly_disbursements in Iceberg."""
+    return read_table("gold.monthly_disbursements") or [{"source": "not_ready"}]
 

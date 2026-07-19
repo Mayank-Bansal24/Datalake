@@ -97,6 +97,8 @@ spec:
                 secretKeyRef:
                   name: datalake-secrets
                   key: MINIO_ROOT_PASSWORD
+            - name: nessie.catalog.service.s3.default-options.request-signing-enabled
+              value: "false"
             
             # Heap memory optimization matching docker-compose
             - name: JAVA_OPTS_APPEND
