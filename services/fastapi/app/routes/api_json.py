@@ -3,11 +3,13 @@ JSON API routes for the Next.js frontend.
 Handles POST with JSON body and enriched GET responses with autofill data.
 """
 import random, string
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional, Any, Dict
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
+import pyarrow as pa
+from ..iceberg_reader import _get_catalog
 from ..database import get_db
 from ..models import (
     Branch, LoanOfficer, Customer, LoanApplication, LoanAccount, EmiRepayment
@@ -376,3 +378,289 @@ async def create_repayment(payload: Dict[str, Any], db: AsyncSession = Depends(g
         return {"repayment_id": str(r.repayment_id)}
     except Exception as e:
         return {"error": str(e)}
+
+
+# ── Seed & Reset Endpoints ───────────────────────────────────────────────────
+
+BRANCHES_SEED = [
+    {"branch_name": "Andheri West Branch",    "city": "Mumbai",    "region": "West",  "ifsc_code": "LOAN0001001", "address": "Link Road, Andheri West"},
+    {"branch_name": "Connaught Place Branch", "city": "New Delhi", "region": "North", "ifsc_code": "LOAN0002001", "address": "CP Inner Circle, New Delhi"},
+    {"branch_name": "Whitefield Branch",      "city": "Bengaluru", "region": "South", "ifsc_code": "LOAN0003001", "address": "ITPL Main Road, Whitefield"},
+    {"branch_name": "Park Street Branch",     "city": "Kolkata",   "region": "East",  "ifsc_code": "LOAN0004001", "address": "23 Park Street, Kolkata"},
+    {"branch_name": "Banjara Hills Branch",   "city": "Hyderabad", "region": "South", "ifsc_code": "LOAN0005001", "address": "Road No. 12, Banjara Hills"},
+    {"branch_name": "Navrangpura Branch",     "city": "Ahmedabad", "region": "West",  "ifsc_code": "LOAN0006001", "address": "CG Road, Navrangpura"},
+    {"branch_name": "T Nagar Branch",         "city": "Chennai",   "region": "South", "ifsc_code": "LOAN0007001", "address": "Usman Road, T Nagar"},
+    {"branch_name": "Koregaon Park Branch",   "city": "Pune",      "region": "West",  "ifsc_code": "LOAN0008001", "address": "North Main Road, Koregaon Park"},
+]
+
+OFFICERS_TEMPLATE = [
+    ("Priya Mehta",            "Junior Officer"),
+    ("Arjun Sharma",           "Senior Officer"),
+    ("Kavita Reddy",           "Manager"),
+    ("Rohan Gupta",            "Junior Officer"),
+    ("Sneha Patel",            "Senior Officer"),
+    ("Vikram Nair",            "Manager"),
+    ("Ananya Krishnamurthy",   "Senior Officer"),
+    ("Deepak Srivastava",      "Junior Officer"),
+]
+
+CUSTOMERS_DATA = [
+    ("Rajesh Kumar Sharma",  780, 1800000, "verified", "RJKS1234A", "rajesh.sharma@email.com",   "9876543210", "Mumbai",    "Maharashtra"),
+    ("Anita Desai",          720, 1200000, "verified", "ANTI5678B", "anita.desai@email.com",     "9765432109", "New Delhi", "Delhi"),
+    ("Suresh Narayanan",     690, 950000,  "verified", "SRSH9012C", "suresh.n@email.com",        "9654321098", "Bengaluru", "Karnataka"),
+    ("Pooja Agarwal",        650, 850000,  "pending",  "PJAG3456D", "pooja.agarwal@email.com",   "9543210987", "Kolkata",   "West Bengal"),
+    ("Mohammed Ali Khan",    760, 2200000, "verified", "MDAK7890E", "m.alikhan@email.com",       "9432109876", "Hyderabad", "Telangana"),
+    ("Divya Krishnamurthy",  810, 3500000, "verified", "DVKR1234F", "divya.k@email.com",         "9321098765", "Chennai",   "Tamil Nadu"),
+    ("Amit Joshi",           540, 750000,  "pending",  "AMTJ5678G", "amit.joshi@email.com",      "9210987654", "Ahmedabad", "Gujarat"),
+    ("Sunita Rao",           700, 1100000, "verified", "SNTR9012H", "sunita.rao@email.com",      "9109876543", "Pune",      "Maharashtra"),
+    ("Kiran Malhotra",       620, 900000,  "pending",  "KRMH3456I", "kiran.m@email.com",         "9098765432", "Mumbai",    "Maharashtra"),
+    ("Lakshmi Venkatesh",    790, 2800000, "verified", "LKVK7890J", "lakshmi.v@email.com",       "8987654321", "Bengaluru", "Karnataka"),
+    ("Deepak Srivastava",    450, 600000,  "rejected", "DPSR1234K", "deepak.sriv@email.com",     "8876543210", "New Delhi", "Delhi"),
+    ("Nisha Kapoor",         730, 1600000, "verified", "NSKP5678L", "nisha.kapoor@email.com",    "8765432109", "Hyderabad", "Telangana"),
+    ("Arun Mehrotra",        770, 2100000, "verified", "ARNM9012M", "arun.m@email.com",          "8654321098", "Chennai",   "Tamil Nadu"),
+    ("Preethi Subramanian",  640, 820000,  "verified", "PRTS3456N", "preethi.s@email.com",       "8543210987", "Kolkata",   "West Bengal"),
+    ("Ravi Teja Reddy",      715, 1350000, "verified", "RVTR7890O", "raviteja.r@email.com",      "8432109876", "Hyderabad", "Telangana"),
+]
+
+LOAN_TYPES     = ["home_loan", "personal_loan", "business_loan", "education_loan", "vehicle_loan"]
+
+def calc_emi_val(principal: float, annual_rate: float, months: int) -> float:
+    r = annual_rate / (12 * 100)
+    if r == 0:
+        return principal / months
+    return principal * r * (1 + r) ** months / ((1 + r) ** months - 1)
+
+
+@router.post("/reset")
+async def reset_data(db: AsyncSession = Depends(get_db)):
+    try:
+        # 1. Truncate operational Postgres tables in dependency order
+        await db.execute(text("TRUNCATE TABLE emi_repayments, loan_accounts, loan_applications, customers, loan_officers, branches CASCADE;"))
+        await db.commit()
+        
+        # 2. Overwrite Iceberg tables with empty Arrow tables (preserves schemas, triggers no crash in stream)
+        catalog = _get_catalog()
+        iceberg_tables = [
+            "bronze.cdc_branches", "bronze.cdc_customers", "bronze.cdc_loan_officers",
+            "bronze.cdc_loan_applications", "bronze.cdc_loan_accounts", "bronze.cdc_emi_repayments",
+            "silver.branches", "silver.customers", "silver.loan_officers",
+            "silver.loan_applications", "silver.loan_accounts", "silver.emi_repayments",
+            "gold.portfolio_summary", "gold.branch_performance", "gold.application_funnel",
+            "gold.repayment_health", "gold.customer_credit_profile", "gold.monthly_disbursements"
+        ]
+        
+        reset_count = 0
+        if catalog:
+            import time
+            for table_name in iceberg_tables:
+                try:
+                    tbl = catalog.load_table(table_name)
+                    now_millis = int(time.time() * 1000)
+                    
+                    # 1. Overwrite with empty Table
+                    empty_table = pa.Table.from_batches([], schema=tbl.schema())
+                    tbl.overwrite(empty_table)
+                    
+                    # 2. Expire all old snapshots (older than the overwrite snapshot we just created)
+                    tbl.expire_snapshots(older_than_timestamp_millis=now_millis)
+                    reset_count += 1
+                except Exception:
+                    # Catch tables that don't exist yet
+                    pass
+        
+        return {
+            "status": "ok",
+            "message": f"Successfully truncated PostgreSQL and reset {reset_count} Iceberg tables."
+        }
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
+
+
+@router.post("/seed")
+async def seed_data(db: AsyncSession = Depends(get_db)):
+    try:
+        # 1. Create branches
+        branches = []
+        for b in BRANCHES_SEED:
+            branch = Branch(
+                branch_name=b["branch_name"],
+                city=b["city"],
+                region=b["region"],
+                ifsc_code=b["ifsc_code"],
+                address=b.get("address"),
+                phone=b.get("phone")
+            )
+            db.add(branch)
+            branches.append(branch)
+        await db.commit()
+        for branch in branches:
+            await db.refresh(branch)
+
+        # 2. Create Loan Officers
+        officers = []
+        for i, (name, designation) in enumerate(OFFICERS_TEMPLATE):
+            branch = branches[i % len(branches)]
+            officer = LoanOfficer(
+                employee_id=gen_code("EMP"),
+                full_name=name,
+                email=name.lower().replace(" ", ".") + "@loanlake.in",
+                phone=f"98{random.randint(10000000, 99999999)}",
+                designation=designation,
+                branch_id=branch.branch_id,
+                joined_at=date.today() - timedelta(days=random.randint(180, 1800))
+            )
+            db.add(officer)
+            officers.append(officer)
+        await db.commit()
+        for officer in officers:
+            await db.refresh(officer)
+
+        # 3. Create Customers
+        customers = []
+        for full_name, score, income, kyc, pan, email, phone, city, state in CUSTOMERS_DATA:
+            branch = random.choice(branches)
+            dob = date.today() - timedelta(days=random.randint(25*365, 55*365))
+            customer = Customer(
+                customer_code=gen_code("CUST"),
+                full_name=full_name,
+                date_of_birth=dob,
+                gender=random.choice(["M", "F"]),
+                pan_number=pan.upper(),
+                aadhar_number="".join(random.choices(string.digits, k=12)),
+                email=email,
+                phone=phone,
+                address=f"{random.randint(1, 999)}, Example Street",
+                city=city,
+                state=state,
+                pincode="".join(random.choices(string.digits, k=6)),
+                annual_income=income,
+                credit_score=score,
+                kyc_status=kyc,
+                branch_id=branch.branch_id
+            )
+            db.add(customer)
+            customers.append(customer)
+        await db.commit()
+        for customer in customers:
+            await db.refresh(customer)
+
+        # 4. Create applications
+        applications = []
+        n_apps = 0
+        statuses_cycle = (["applied"] * 3 + ["under_review"] * 2 + ["approved"] * 3 + ["rejected"] + ["disbursed"] * 2)
+        
+        LOAN_PURPOSES  = {
+            "home_loan":      ["Purchase of flat in metro city", "Construction of house", "Home extension"],
+            "personal_loan":  ["Medical emergency", "Wedding expenses", "Travel and leisure", "Debt consolidation"],
+            "business_loan":  ["Working capital requirement", "Equipment purchase", "Business expansion"],
+            "education_loan": ["MBA from IIM", "Engineering degree", "Study abroad — MS program"],
+            "vehicle_loan":   ["Purchase of sedan car", "Commercial vehicle purchase", "Two-wheeler purchase"],
+        }
+        LOAN_RATES     = {"home_loan": 8.5, "personal_loan": 13.5, "business_loan": 12.0, "education_loan": 9.5, "vehicle_loan": 10.5}
+        LOAN_TENURES   = {"home_loan": [120, 180, 240, 300], "personal_loan": [24, 36, 48, 60], "business_loan": [36, 48, 60, 84], "education_loan": [60, 84, 96, 120], "vehicle_loan": [36, 48, 60]}
+        LOAN_AMOUNTS   = {"home_loan": (1500000, 8000000), "personal_loan": (200000, 1000000), "business_loan": (500000, 3000000), "education_loan": (300000, 2000000), "vehicle_loan": (300000, 1500000)}
+
+        for i, customer in enumerate(customers):
+            n_loans = random.randint(1, 3)
+            for _ in range(n_loans):
+                lt = random.choice(LOAN_TYPES)
+                lo, hi = LOAN_AMOUNTS[lt]
+                amount = random.randint(lo // 50000, hi // 50000) * 50000
+                tenure = random.choice(LOAN_TENURES[lt])
+                branch = branches[i % len(branches)]
+                officer = random.choice(officers) if officers else None
+                status = statuses_cycle[(i + n_apps) % len(statuses_cycle)]
+                
+                app = LoanApplication(
+                    application_number=gen_app_number(),
+                    customer_id=customer.customer_id,
+                    officer_id=officer.officer_id if officer else None,
+                    branch_id=branch.branch_id,
+                    loan_type=lt,
+                    amount_requested=amount,
+                    tenure_months=tenure,
+                    purpose=random.choice(LOAN_PURPOSES[lt]),
+                    status=status
+                )
+                db.add(app)
+                applications.append(app)
+                n_apps += 1
+        await db.commit()
+        for app in applications:
+            await db.refresh(app)
+
+        # 5. Create Accounts & repayments
+        accounts_created = 0
+        disbursed_apps = [a for a in applications if a.status in ("approved", "disbursed")]
+        
+        for app in disbursed_apps[:10]: # cap at 10 for demo
+            rate = LOAN_RATES.get(app.loan_type, 12.0)
+            principal = app.amount_requested
+            tenure = app.tenure_months
+            emi = round(calc_emi_val(principal, rate, tenure), 2)
+            disbursed_at = date.today() - timedelta(days=random.randint(30, 365))
+            maturity_date = disbursed_at + timedelta(days=tenure * 30)
+            
+            acc = LoanAccount(
+                application_id=app.application_id,
+                customer_id=app.customer_id,
+                branch_id=app.branch_id,
+                loan_type=app.loan_type,
+                principal_amount=principal,
+                interest_rate=rate,
+                tenure_months=tenure,
+                emi_amount=emi,
+                disbursed_at=datetime.combine(disbursed_at, datetime.min.time()),
+                maturity_date=maturity_date,
+                outstanding_balance=principal,
+                total_paid=0,
+                status="active"
+            )
+            db.add(acc)
+            await db.commit()
+            await db.refresh(acc)
+            accounts_created += 1
+
+            # EMI history
+            months_elapsed = max(1, (date.today() - disbursed_at).days // 30)
+            emis_to_create = min(months_elapsed, 6)
+            
+            remaining = float(principal)
+            monthly_rate = rate / (12 * 100)
+            
+            for emi_num in range(1, emis_to_create + 1):
+                interest_comp = round(remaining * monthly_rate, 2)
+                principal_comp = round(emi - interest_comp, 2)
+                remaining = max(0, remaining - principal_comp)
+                
+                due_date = disbursed_at + timedelta(days=emi_num * 30)
+                is_late = random.random() < 0.15
+                days_overdue = random.randint(1, 30) if is_late else 0
+                penalty = round(emi * 0.02 * days_overdue / 30, 2) if is_late else 0
+                paid_date = due_date + timedelta(days=days_overdue)
+                status = "late" if is_late else "paid"
+                
+                rep = EmiRepayment(
+                    account_id=acc.account_id,
+                    customer_id=app.customer_id,
+                    emi_number=emi_num,
+                    due_date=due_date,
+                    paid_date=paid_date,
+                    emi_amount=emi,
+                    principal_component=principal_comp,
+                    interest_component=interest_comp,
+                    penalty_amount=penalty,
+                    total_paid=round(emi + penalty, 2),
+                    payment_mode=random.choice(["online", "neft", "upi", "cash"]),
+                    status=status,
+                    days_overdue=days_overdue
+                )
+                db.add(rep)
+        
+        await db.commit()
+        return {
+            "status": "ok",
+            "message": f"Successfully seeded PostgreSQL tables. Created {accounts_created} active accounts and EMIs."
+        }
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
