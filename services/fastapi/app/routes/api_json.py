@@ -450,7 +450,10 @@ async def reset_data(db: AsyncSession = Depends(get_db)):
         ]
         
         reset_count = 0
-        if catalog:
+        errors = []
+        if catalog is None:
+            errors.append("Iceberg catalog could not be loaded (check credentials & network connection)")
+        else:
             import time
             for table_name in iceberg_tables:
                 try:
@@ -464,13 +467,16 @@ async def reset_data(db: AsyncSession = Depends(get_db)):
                     # 2. Expire all old snapshots (older than the overwrite snapshot we just created)
                     tbl.expire_snapshots(older_than_timestamp_millis=now_millis)
                     reset_count += 1
-                except Exception:
-                    # Catch tables that don't exist yet
-                    pass
+                except Exception as e:
+                    # Capture actual error unless it is a standard table-not-found error (expected for brand new tables)
+                    err_str = str(e)
+                    if "NoSuchTableError" not in err_str and "not found" not in err_str.lower():
+                        errors.append(f"Reset failed for {table_name}: {err_str}")
         
         return {
             "status": "ok",
-            "message": f"Successfully truncated PostgreSQL and reset {reset_count} Iceberg tables."
+            "message": f"Successfully truncated PostgreSQL and reset {reset_count} Iceberg tables.",
+            "errors": errors if errors else None
         }
     except Exception as e:
         return {"status": "error", "error": str(e)}
