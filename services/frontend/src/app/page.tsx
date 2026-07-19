@@ -4,6 +4,7 @@ import { getStats, getPortfolio, type Stats, type Portfolio, formatINR, formatPc
 import StatCard from '@/components/StatCard'
 import { LoadingSpinner, ErrorMessage, PageHeader } from '@/components/ui'
 import { Users, FileText, Banknote, ShieldAlert, TrendingDown, RotateCcw, RefreshCw } from 'lucide-react'
+import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from 'recharts'
 
 export default function OverviewPage() {
   const [stats, setStats] = useState<Stats | null>(null)
@@ -122,29 +123,71 @@ export default function OverviewPage() {
           {/* Book Composition */}
           <div className="card">
             <h3 className="card-title">Book Composition</h3>
-            <div className="space-y-3">
-              {[
-                { label: 'Active', count: portfolio.active_loans, total: portfolio.total_loans, color: 'bg-emerald-500' },
-                { label: 'Closed', count: portfolio.closed_loans, total: portfolio.total_loans, color: 'bg-blue-500' },
-                { label: 'Defaulted', count: portfolio.defaulted_loans, total: portfolio.total_loans, color: 'bg-red-500' },
-              ].map(({ label, count, total, color }) => {
-                const pct = total > 0 ? (count / total) * 100 : 0
-                return (
-                  <div key={label}>
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-slate-400">{label}</span>
-                      <span className="text-white">{count} <span className="text-slate-500">({pct.toFixed(1)}%)</span></span>
-                    </div>
-                    <div className="h-1.5 bg-white/10 rounded-full overflow-hidden">
-                      <div className={`h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
-                )
-              })}
-              <div className="flex justify-between text-xs pt-2 border-t border-white/[0.06]">
-                <span className="text-slate-400">Avg Interest Rate</span>
-                <span className="text-white font-medium">{portfolio.avg_interest_rate?.toFixed(2) ?? '—'}% p.a.</span>
+            {portfolio.total_loans > 0 ? (
+              <div className="flex flex-col sm:flex-row items-center gap-4">
+                <div className="w-[120px] h-[120px] flex-shrink-0">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={[
+                          { name: 'Active', value: portfolio.active_loans, color: '#10b981' },
+                          { name: 'Closed', value: portfolio.closed_loans, color: '#3b82f6' },
+                          { name: 'Defaulted', value: portfolio.defaulted_loans, color: '#ef4444' },
+                        ].filter(x => x.value > 0)}
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={30}
+                        outerRadius={45}
+                        paddingAngle={2}
+                        dataKey="value"
+                      >
+                        {[
+                          { name: 'Active', value: portfolio.active_loans, color: '#10b981' },
+                          { name: 'Closed', value: portfolio.closed_loans, color: '#3b82f6' },
+                          { name: 'Defaulted', value: portfolio.defaulted_loans, color: '#ef4444' },
+                        ].filter(x => x.value > 0).map((d, i) => (
+                          <Cell key={i} fill={d.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        contentStyle={{
+                          background: '#1e1e4a',
+                          border: '1px solid rgba(255,255,255,0.1)',
+                          borderRadius: 8,
+                          color: '#f1f5f9',
+                          fontSize: 10
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="flex-1 space-y-2.5 w-full">
+                  {[
+                    { label: 'Active', count: portfolio.active_loans, total: portfolio.total_loans, color: 'bg-emerald-500' },
+                    { label: 'Closed', count: portfolio.closed_loans, total: portfolio.total_loans, color: 'bg-blue-500' },
+                    { label: 'Defaulted', count: portfolio.defaulted_loans, total: portfolio.total_loans, color: 'bg-red-500' },
+                  ].map(({ label, count, total, color }) => {
+                    const pct = total > 0 ? (count / total) * 100 : 0
+                    return (
+                      <div key={label} className="text-xs">
+                        <div className="flex justify-between mb-0.5">
+                          <span className="text-slate-400 font-medium">{label}</span>
+                          <span className="text-white font-semibold">{count} <span className="text-slate-500 font-normal">({pct.toFixed(0)}%)</span></span>
+                        </div>
+                        <div className="h-1 bg-white/10 rounded-full overflow-hidden">
+                          <div className={`h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
+            ) : (
+              <div className="text-slate-500 text-xs py-8 text-center">No loans recorded yet</div>
+            )}
+            <div className="flex justify-between text-xs pt-3 mt-3 border-t border-white/[0.06]">
+              <span className="text-slate-400">Avg Interest Rate</span>
+              <span className="text-white font-medium">{portfolio.avg_interest_rate?.toFixed(2) ?? '—'}% p.a.</span>
             </div>
           </div>
         </div>

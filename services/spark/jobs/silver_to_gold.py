@@ -2,6 +2,11 @@
 silver_to_gold.py — Spark batch job: Silver → Gold (loan analytics aggregations).
 
 Reads from Silver, runs business-level aggregations, overwrites Gold tables.
+
+Rate/ratio fields are stored as DECIMAL FRACTIONS (0.0–1.0), NOT percentages,
+to match the frontend's formatPct() which multiplies by 100 for display.
+Credit band keys use UPPERCASE_WITH_UNDERSCORE to match BAND_CONFIG in the
+frontend customers page.
 """
 
 import logging
@@ -38,7 +43,7 @@ def agg_portfolio_summary(spark: SparkSession) -> None:
 
 def agg_branch_performance(spark: SparkSession) -> None:
     try:
-        apps = spark.table("nessie.silver.loan_applications")
+        apps  = spark.table("nessie.silver.loan_applications")
         accts = spark.table("nessie.silver.loan_accounts")
         if apps.count() == 0:
             logger.info("silver.loan_applications empty — skipping branch_performance")
@@ -63,10 +68,11 @@ def agg_branch_performance(spark: SparkSession) -> None:
             .join(acct_agg, F.col("branch_id") == F.col("a_branch_id"), "left")
             .drop("a_branch_id")
             .withColumn(
+                # FIX: store as 0.0–1.0 fraction, not 0–100 percentage
                 "collection_efficiency",
                 F.when(
                     (F.col("total_paid") + F.col("outstanding_balance")) > 0,
-                    F.round(F.col("total_paid") / (F.col("total_paid") + F.col("outstanding_balance")) * 100, 2)
+                    F.round(F.col("total_paid") / (F.col("total_paid") + F.col("outstanding_balance")), 4)
                 ).otherwise(F.lit(0.0))
             )
             .fillna(0)
@@ -97,11 +103,16 @@ def agg_application_funnel(spark: SparkSession) -> None:
             F.sum(F.when(F.col("status") == "closed", 1).otherwise(0)).alias("closed_count"),
             F.sum(F.when(F.col("status") == "defaulted", 1).otherwise(0)).alias("defaulted_count"),
         ).withColumn(
+            # FIX: 0.0–1.0 fraction
             "approval_rate",
-            F.round(F.col("approved_count") / F.col("applied_count") * 100, 2)
+            F.round(F.col("approved_count") / F.col("applied_count"), 4)
         ).withColumn(
+            # FIX: 0.0–1.0 fraction
             "disbursement_rate",
-            F.round((F.col("disbursed_count") + F.col("active_count") + F.col("closed_count")) / F.col("applied_count") * 100, 2)
+            F.round(
+                (F.col("disbursed_count") + F.col("active_count") + F.col("closed_count")) / F.col("applied_count"),
+                4
+            )
         )
         result.writeTo("nessie.gold.application_funnel").createOrReplace()
         logger.info("gold.application_funnel: %d rows", result.count())
@@ -124,9 +135,11 @@ def agg_repayment_health(spark: SparkSession) -> None:
             F.sum(F.coalesce("penalty_amount", F.lit(0))).alias("total_penalty"),
             F.avg(F.coalesce("days_overdue", F.lit(0))).alias("avg_days_overdue"),
         ).withColumn(
-            "on_time_rate", F.round(F.col("on_time_count") / F.col("total_emis") * 100, 2)
+            # FIX: 0.0–1.0 fraction
+            "on_time_rate", F.round(F.col("on_time_count") / F.col("total_emis"), 4)
         ).withColumn(
-            "default_rate", F.round(F.col("defaulted_count") / F.col("total_emis") * 100, 2)
+            # FIX: 0.0–1.0 fraction
+            "default_rate", F.round(F.col("defaulted_count") / F.col("total_emis"), 4)
         )
         result.writeTo("nessie.gold.repayment_health").createOrReplace()
         logger.info("gold.repayment_health: %d rows", result.count())
@@ -137,18 +150,20 @@ def agg_repayment_health(spark: SparkSession) -> None:
 def agg_customer_credit_profile(spark: SparkSession) -> None:
     try:
         customers = spark.table("nessie.silver.customers")
-        accounts = spark.table("nessie.silver.loan_accounts")
+        accounts  = spark.table("nessie.silver.loan_accounts")
         if customers.count() == 0:
             logger.info("silver.customers empty — skipping customer_credit_profile")
             return
 
+        # FIX: band keys now match frontend BAND_CONFIG exactly (UPPERCASE_UNDERSCORE)
+        # Thresholds aligned with frontend label descriptions
         c_with_band = customers.withColumn(
             "credit_band",
-            F.when(F.col("credit_score") < 580, "Poor")
-            .when(F.col("credit_score") < 670, "Fair")
-            .when(F.col("credit_score") < 740, "Good")
-            .when(F.col("credit_score") < 800, "Very Good")
-            .otherwise("Excellent")
+            F.when(F.col("credit_score") >= 750, "EXCELLENT")
+            .when(F.col("credit_score") >= 700, "GOOD")
+            .when(F.col("credit_score") >= 650, "FAIR")
+            .when(F.col("credit_score") >= 600, "POOR")
+            .otherwise("VERY_POOR")
         )
 
         acct_agg = accounts.groupBy(F.col("customer_id").alias("a_cid")).agg(
@@ -163,7 +178,8 @@ def agg_customer_credit_profile(spark: SparkSession) -> None:
             F.avg("annual_income").alias("avg_income"),
             F.sum(F.coalesce("total_loan_amount", F.lit(0))).alias("total_loan_amount"),
             F.avg(F.coalesce("total_loan_amount", F.lit(0))).alias("avg_loan_amount"),
-            F.round(F.avg(F.coalesce(F.col("has_default").cast("double"), F.lit(0))) * 100, 2).alias("default_rate"),
+            # FIX: 0.0–1.0 fraction
+            F.round(F.avg(F.coalesce(F.col("has_default").cast("double"), F.lit(0))), 4).alias("default_rate"),
         )
         result.writeTo("nessie.gold.customer_credit_profile").createOrReplace()
         logger.info("gold.customer_credit_profile: %d rows", result.count())
