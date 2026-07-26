@@ -390,11 +390,66 @@ services:
     networks:
       - lakehouse
 
+  # ─── StarRocks (OLAP query engine — reads Iceberg Silver via REST catalog) ──
+  # FE + BE bundled in one container (~1 GB RAM).
+  # Connect with any MySQL client: mysql -h localhost -P 9030 -u root
+  # Then: SET CATALOG nessie_iceberg; SHOW DATABASES;
+  starrocks:
+    image: starrocks/allin1-ubi:3.3-latest
+    container_name: starrocks
+    hostname: starrocks
+    ports:
+      - "9030:9030"    # MySQL wire protocol (DBeaver / mysql CLI)
+      - "8030:8030"    # FE HTTP
+      - "8040:8040"    # BE HTTP
+    volumes:
+      - starrocks_data:/data/deploy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8030/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 15
+      start_period: 120s
+    depends_on:
+      nessie:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse
+
+  # ─── StarRocks Init (one-shot: create external catalog + sr_analytics DB) ───
+  # Retries the MySQL port until StarRocks FE is fully ready, then executes
+  # init.sql. Runs exactly once per 'docker-compose up'. Safe to re-run.
+  starrocks-init:
+    image: mysql:8.0
+    container_name: starrocks-init
+    volumes:
+      - ./services/starrocks/init.sql:/etc/starrocks/init.sql:ro
+    command: >
+      bash -c "
+        echo 'Waiting for StarRocks MySQL port...';
+        until mysql -h starrocks -P 9030 -u root --connect-timeout=5
+              -e 'SELECT 1' >/dev/null 2>&1; do
+          sleep 5;
+        done;
+        echo 'StarRocks ready -- applying init.sql';
+        mysql -h starrocks -P 9030 -u root < /etc/starrocks/init.sql;
+        echo 'StarRocks init complete';
+      "
+    depends_on:
+      starrocks:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - lakehouse
+
 volumes:
   pgapp_data:
   pgnessie_data:
   kafka_data:
   minio_data:
+  starrocks_data:
 
 networks:
   lakehouse:
