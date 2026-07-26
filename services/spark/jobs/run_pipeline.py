@@ -29,8 +29,8 @@ logging.basicConfig(
 logger = logging.getLogger("run_pipeline")
 
 # ── Config ────────────────────────────────────────────────────────────────────
-POLL_INTERVAL         = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "10"))    # how often to check snapshots
-ETL_MAX_IDLE          = int(os.getenv("ETL_MAX_IDLE_SECONDS", "300"))        # force-run even if no new data
+POLL_INTERVAL         = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "900"))   # 15 minutes (900s)
+ETL_MAX_IDLE          = int(os.getenv("ETL_MAX_IDLE_SECONDS", "1800"))       # 30 minutes (1800s)
 COMPACTION_INTERVAL   = int(os.getenv("COMPACTION_INTERVAL_HOURS", "24")) * 3600  # compaction cadence
 LOG_ROW_COUNT_EVERY_N = int(os.getenv("LOG_ROW_COUNT_EVERY_N_CYCLES", "10"))  # throttle row-count logging
 

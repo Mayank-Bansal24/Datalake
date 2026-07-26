@@ -309,8 +309,8 @@ services:
       --conf spark.ui.enabled=false
       /opt/spark/jobs/run_pipeline.py
     environment:
-      ETL_POLL_INTERVAL_SECONDS:         ${ETL_POLL_INTERVAL_SECONDS:-10}
-      ETL_MAX_IDLE_SECONDS:              ${ETL_MAX_IDLE_SECONDS:-300}
+      ETL_POLL_INTERVAL_SECONDS:         ${ETL_POLL_INTERVAL_SECONDS:-900}
+      ETL_MAX_IDLE_SECONDS:              ${ETL_MAX_IDLE_SECONDS:-1800}
       COMPACTION_ENABLED:                ${COMPACTION_ENABLED:-true}
       COMPACTION_INTERVAL_HOURS:         ${COMPACTION_INTERVAL_HOURS:-24}
       COMPACTION_TARGET_FILE_SIZE_MB:    ${COMPACTION_TARGET_FILE_SIZE_MB:-128}
