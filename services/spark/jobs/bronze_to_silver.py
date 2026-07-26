@@ -15,12 +15,25 @@ logger = logging.getLogger("bronze_to_silver")
 
 
 def deduplicate(df: DataFrame, id_col: str) -> DataFrame:
-    """Keep the latest CDC record per entity ID based on _ts_ms."""
+    """
+    Keep the latest CDC record per entity ID based on _ts_ms.
+
+    Correctly handles deletes: if the latest event for an entity is _op='d'
+    (deleted from PostgreSQL), that entity is excluded from Silver entirely.
+
+    Previous bug: filtering out 'd' BEFORE the window meant deletes were
+    invisible to the deduplication logic, so deleted entities stayed in Silver
+    forever even after being removed from the source database.
+    """
     w = Window.partitionBy(id_col).orderBy(F.desc("_ts_ms"))
     return (
-        df.filter(F.col("_op").isin("c", "u", "r"))
+        df
+        # Step 1: rank ALL ops (including 'd') by recency — no pre-filter
         .withColumn("_rn", F.row_number().over(w))
+        # Step 2: keep only the single latest event per entity
         .filter(F.col("_rn") == 1)
+        # Step 3: NOW exclude entities whose latest event is a delete
+        .filter(F.col("_op") != "d")
         .drop("_rn", "_op", "_ts_ms", "_kafka_topic", "_ingested_at")
     )
 
