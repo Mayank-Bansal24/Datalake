@@ -52,6 +52,8 @@ ALL_TABLES = [
     "nessie.gold.repayment_health",
     "nessie.gold.customer_credit_profile",
     "nessie.gold.monthly_disbursements",
+    # Meta layer
+    "nessie._meta.etl_watermarks",
 ]
 
 

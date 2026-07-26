@@ -12,7 +12,7 @@ logger = logging.getLogger("init_tables")
 
 def init_tables(spark: SparkSession) -> None:
     logger.info("Creating namespaces ...")
-    for ns in ["nessie.bronze", "nessie.silver", "nessie.gold"]:
+    for ns in ["nessie.bronze", "nessie.silver", "nessie.gold", "nessie._meta", "nessie.analytics"]:
         spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {ns}")
         logger.info("  namespace: %s", ns)
 
@@ -154,6 +154,13 @@ def init_tables(spark: SparkSession) -> None:
         """CREATE TABLE IF NOT EXISTS nessie.gold.monthly_disbursements (
             month STRING, loan_type STRING,
             disbursement_count LONG, total_amount DOUBLE, avg_amount DOUBLE
+        ) USING iceberg""",
+
+        # ──────────────── META (ETL watermarks for incremental Bronze→Silver) ─
+        """CREATE TABLE IF NOT EXISTS nessie._meta.etl_watermarks (
+            table_name        STRING  NOT NULL,
+            last_snapshot_id  BIGINT,
+            processed_at      TIMESTAMP
         ) USING iceberg""",
     ]
 

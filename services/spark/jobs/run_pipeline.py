@@ -20,6 +20,7 @@ from init_tables import init_tables
 from bronze_to_silver import run as bronze_to_silver
 from silver_to_gold import run as silver_to_gold
 from compact_tables import run as compact_tables
+import watermark_store
 
 logging.basicConfig(
     level=logging.INFO,
@@ -106,15 +107,30 @@ def log_row_counts(spark: SparkSession) -> None:
 def run_etl(spark: SparkSession, cycle: int) -> None:
     logger.info("════ Cycle %d — Bronze → Silver → Gold ════", cycle)
 
-    # Snapshot Silver BEFORE Bronze→Silver runs
+    # ── 1. Load persisted watermarks ────────────────────────────────
+    watermarks = watermark_store.read(spark)
+
+    # ── 2. Snapshot Silver BEFORE Bronze→Silver ─────────────────────
     silver_before = get_snapshot_fingerprint(spark, SILVER_TABLES)
 
+    # ── 3. Get current Bronze snapshot IDs (already fetched in main loop) ───
+    current_bronze = get_snapshot_fingerprint(spark, BRONZE_TABLES)
+
+    # ── 4. Run incremental Bronze → Silver, get new watermarks ──────────
     try:
-        bronze_to_silver(spark)
+        new_watermarks = bronze_to_silver(spark, watermarks, current_bronze)
     except Exception as e:
         logger.error("bronze_to_silver failed: %s", e)
+        new_watermarks = {}
 
-    # Snapshot Silver AFTER Bronze→Silver — skip Gold if Silver unchanged
+    # ── 5. Persist updated watermarks ────────────────────────────
+    if new_watermarks:
+        try:
+            watermark_store.write(spark, new_watermarks)
+        except Exception as e:
+            logger.error("watermark write failed: %s", e)
+
+    # ── 6. Skip Gold if Silver unchanged ───────────────────────────
     silver_after = get_snapshot_fingerprint(spark, SILVER_TABLES)
     if has_new_data(silver_before, silver_after, SILVER_TABLES):
         try:
@@ -124,6 +140,7 @@ def run_etl(spark: SparkSession, cycle: int) -> None:
     else:
         logger.info("Silver unchanged this cycle — skipping Gold aggregations")
 
+    # ── 7. Periodic row count logging ─────────────────────────────
     if cycle % LOG_ROW_COUNT_EVERY_N == 0:
         log_row_counts(spark)
 
