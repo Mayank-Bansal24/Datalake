@@ -460,12 +460,10 @@ async def reset_data(db: AsyncSession = Depends(get_db)):
                     tbl = catalog.load_table(table_name)
                     now_millis = int(time.time() * 1000)
                     
-                    # 1. Overwrite with empty Table
-                    empty_table = pa.Table.from_batches([], schema=tbl.schema())
+                    # 1. Overwrite with empty Table (convert Iceberg schema to PyArrow schema)
+                    from pyiceberg.io.pyarrow import schema_to_pyarrow
+                    empty_table = pa.Table.from_batches([], schema=schema_to_pyarrow(tbl.schema()))
                     tbl.overwrite(empty_table)
-                    
-                    # 2. Expire all old snapshots (older than the overwrite snapshot we just created)
-                    tbl.expire_snapshots(older_than_timestamp_millis=now_millis)
                     reset_count += 1
                 except Exception as e:
                     # Capture actual error unless it is a standard table-not-found error (expected for brand new tables)
@@ -601,13 +599,14 @@ async def seed_data(db: AsyncSession = Depends(get_db)):
         
         for app in disbursed_apps[:10]: # cap at 10 for demo
             rate = LOAN_RATES.get(app.loan_type, 12.0)
-            principal = app.amount_requested
+            principal = float(app.amount_requested)
             tenure = app.tenure_months
             emi = round(calc_emi_val(principal, rate, tenure), 2)
             disbursed_at = date.today() - timedelta(days=random.randint(30, 365))
             maturity_date = disbursed_at + timedelta(days=tenure * 30)
             
             acc = LoanAccount(
+                account_number=gen_account_number(),
                 application_id=app.application_id,
                 customer_id=app.customer_id,
                 branch_id=app.branch_id,
