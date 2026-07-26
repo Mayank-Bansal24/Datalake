@@ -31,6 +31,7 @@ logger = logging.getLogger("run_pipeline")
 POLL_INTERVAL         = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "10"))    # how often to check snapshots
 ETL_MAX_IDLE          = int(os.getenv("ETL_MAX_IDLE_SECONDS", "300"))        # force-run even if no new data
 COMPACTION_INTERVAL   = int(os.getenv("COMPACTION_INTERVAL_HOURS", "24")) * 3600  # compaction cadence
+LOG_ROW_COUNT_EVERY_N = int(os.getenv("LOG_ROW_COUNT_EVERY_N_CYCLES", "10"))  # throttle row-count logging
 
 BRONZE_TABLES = [
     "nessie.bronze.cdc_branches",
@@ -41,19 +42,27 @@ BRONZE_TABLES = [
     "nessie.bronze.cdc_emi_repayments",
 ]
 
+SILVER_TABLES = [
+    "nessie.silver.branches",
+    "nessie.silver.customers",
+    "nessie.silver.loan_officers",
+    "nessie.silver.loan_applications",
+    "nessie.silver.loan_accounts",
+    "nessie.silver.emi_repayments",
+]
+
 
 # ── Snapshot fingerprint ──────────────────────────────────────────────────────
 
-def get_snapshot_fingerprint(spark: SparkSession) -> dict:
+def get_snapshot_fingerprint(spark: SparkSession, tables: list) -> dict:
     """
-    Return a dict of {table_name: current_snapshot_id}.
+    Return a dict of {table_name: current_snapshot_id} for the given tables.
     Snapshot ID changes whenever new data is appended to a table.
     Uses Iceberg metadata — no full table scan needed.
     """
     fingerprint = {}
-    for table in BRONZE_TABLES:
+    for table in tables:
         try:
-            # iceberg_snapshots() returns metadata only — very cheap
             rows = spark.sql(
                 f"SELECT snapshot_id FROM {table}.snapshots ORDER BY committed_at DESC LIMIT 1"
             ).collect()
@@ -63,9 +72,9 @@ def get_snapshot_fingerprint(spark: SparkSession) -> dict:
     return fingerprint
 
 
-def has_new_data(old: dict, new: dict) -> bool:
-    """Return True if any Bronze table has a new snapshot since last ETL run."""
-    for table in BRONZE_TABLES:
+def has_new_data(old: dict, new: dict, tables: list) -> bool:
+    """Return True if any table in the given list has a new snapshot since last check."""
+    for table in tables:
         if old.get(table) != new.get(table):
             logger.info("New data detected in %s (snapshot changed)", table)
             return True
@@ -96,15 +105,27 @@ def log_row_counts(spark: SparkSession) -> None:
 
 def run_etl(spark: SparkSession, cycle: int) -> None:
     logger.info("════ Cycle %d — Bronze → Silver → Gold ════", cycle)
+
+    # Snapshot Silver BEFORE Bronze→Silver runs
+    silver_before = get_snapshot_fingerprint(spark, SILVER_TABLES)
+
     try:
         bronze_to_silver(spark)
     except Exception as e:
         logger.error("bronze_to_silver failed: %s", e)
-    try:
-        silver_to_gold(spark)
-    except Exception as e:
-        logger.error("silver_to_gold failed: %s", e)
-    log_row_counts(spark)
+
+    # Snapshot Silver AFTER Bronze→Silver — skip Gold if Silver unchanged
+    silver_after = get_snapshot_fingerprint(spark, SILVER_TABLES)
+    if has_new_data(silver_before, silver_after, SILVER_TABLES):
+        try:
+            silver_to_gold(spark)
+        except Exception as e:
+            logger.error("silver_to_gold failed: %s", e)
+    else:
+        logger.info("Silver unchanged this cycle — skipping Gold aggregations")
+
+    if cycle % LOG_ROW_COUNT_EVERY_N == 0:
+        log_row_counts(spark)
 
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
@@ -120,6 +141,8 @@ def main() -> None:
     logger.info("ETL Pipeline starting (event-driven mode)")
     logger.info("  Poll interval : %ds (snapshot check)", POLL_INTERVAL)
     logger.info("  Max idle      : %ds (force-run fallback)", ETL_MAX_IDLE)
+    logger.info("  Compaction    : every %dh", COMPACTION_INTERVAL // 3600)
+    logger.info("  Row count log : every %d cycles", LOG_ROW_COUNT_EVERY_N)
 
     logger.info("Initializing schema ...")
     init_tables(spark)
@@ -131,9 +154,9 @@ def main() -> None:
 
     while True:
         now = time.monotonic()
-        current_fingerprint = get_snapshot_fingerprint(spark)
+        current_fingerprint = get_snapshot_fingerprint(spark, BRONZE_TABLES)
 
-        new_data      = has_new_data(last_fingerprint, current_fingerprint)
+        new_data      = has_new_data(last_fingerprint, current_fingerprint, BRONZE_TABLES)
         idle_too_long = (now - last_etl_time) >= ETL_MAX_IDLE
 
         if new_data or idle_too_long:

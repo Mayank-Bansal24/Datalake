@@ -1,29 +1,35 @@
 """
 silver_to_gold.py — Spark batch job: Silver → Gold (loan analytics aggregations).
 
-Reads from Silver, runs business-level aggregations, overwrites Gold tables.
+Performance optimisations (vs original):
+  - Silver DataFrames are loaded ONCE with column pruning at run() level and
+    cached in memory. Individual agg functions receive pre-loaded DFs instead
+    of re-reading from the catalog (eliminates 3-4x redundant Parquet scans).
+  - rdd.isEmpty() replaces df.count()==0 for empty-table guards — short-circuits
+    after reading the first partition rather than scanning the whole table.
+  - silver.branches is F.broadcast()-ed: it is tiny (~10 rows) so broadcasting
+    eliminates the shuffle join entirely for branch-enriched aggregations.
 
 Rate/ratio fields are stored as DECIMAL FRACTIONS (0.0–1.0), NOT percentages,
-to match the frontend's formatPct() which multiplies by 100 for display.
+to match the frontend’s formatPct() which multiplies by 100 for display.
 Credit band keys use UPPERCASE_WITH_UNDERSCORE to match BAND_CONFIG in the
 frontend customers page.
 """
 
 import logging
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
 
 logger = logging.getLogger("silver_to_gold")
 
 
-def agg_portfolio_summary(spark: SparkSession) -> None:
+def agg_portfolio_summary(accounts: DataFrame) -> None:
     try:
-        df = spark.table("nessie.silver.loan_accounts")
-        if df.count() == 0:
+        if accounts.rdd.isEmpty():
             logger.info("silver.loan_accounts empty — skipping portfolio_summary")
             return
-        result = df.agg(
+        result = accounts.agg(
             F.count("*").alias("total_loans"),
             F.sum(F.when(F.col("status") == "active", 1).otherwise(0)).alias("active_loans"),
             F.sum(F.when(F.col("status") == "closed", 1).otherwise(0)).alias("closed_loans"),
@@ -41,14 +47,11 @@ def agg_portfolio_summary(spark: SparkSession) -> None:
         logger.error("portfolio_summary failed: %s", e)
 
 
-def agg_branch_performance(spark: SparkSession) -> None:
+def agg_branch_performance(apps: DataFrame, accts: DataFrame, branches: DataFrame) -> None:
     try:
-        apps  = spark.table("nessie.silver.loan_applications")
-        accts = spark.table("nessie.silver.loan_accounts")
-        if apps.count() == 0:
+        if apps.rdd.isEmpty():
             logger.info("silver.loan_applications empty — skipping branch_performance")
             return
-
         app_agg = apps.groupBy("branch_id", "branch_name").agg(
             F.count("*").alias("total_applications"),
             F.sum(F.when(F.col("status").isin("approved", "disbursed", "active", "closed", "defaulted"), 1).otherwise(0)).alias("approved_count"),
@@ -78,8 +81,7 @@ def agg_branch_performance(spark: SparkSession) -> None:
             .fillna(0)
         )
 
-        # Get city/region from silver.branches
-        branches = spark.table("nessie.silver.branches").select("branch_id", "city", "region")
+        # branches is already broadcast at run() level — join for city/region enrichment
         result = result.join(branches, "branch_id", "left")
         result.writeTo("nessie.gold.branch_performance").createOrReplace()
         logger.info("gold.branch_performance: %d rows", result.count())
@@ -87,13 +89,12 @@ def agg_branch_performance(spark: SparkSession) -> None:
         logger.error("branch_performance failed: %s", e)
 
 
-def agg_application_funnel(spark: SparkSession) -> None:
+def agg_application_funnel(apps: DataFrame) -> None:
     try:
-        df = spark.table("nessie.silver.loan_applications")
-        if df.count() == 0:
+        if apps.rdd.isEmpty():
             logger.info("silver.loan_applications empty — skipping application_funnel")
             return
-        result = df.groupBy("loan_type").agg(
+        result = apps.groupBy("loan_type").agg(
             F.count("*").alias("applied_count"),
             F.sum(F.when(F.col("status") == "under_review", 1).otherwise(0)).alias("under_review_count"),
             F.sum(F.when(F.col("status") == "approved", 1).otherwise(0)).alias("approved_count"),
@@ -120,13 +121,12 @@ def agg_application_funnel(spark: SparkSession) -> None:
         logger.error("application_funnel failed: %s", e)
 
 
-def agg_repayment_health(spark: SparkSession) -> None:
+def agg_repayment_health(repayments: DataFrame) -> None:
     try:
-        df = spark.table("nessie.silver.emi_repayments")
-        if df.count() == 0:
+        if repayments.rdd.isEmpty():
             logger.info("silver.emi_repayments empty — skipping repayment_health")
             return
-        result = df.groupBy("loan_type").agg(
+        result = repayments.groupBy("loan_type").agg(
             F.count("*").alias("total_emis"),
             F.sum(F.when(F.col("status") == "on_time", 1).otherwise(0)).alias("on_time_count"),
             F.sum(F.when(F.col("status") == "late", 1).otherwise(0)).alias("late_count"),
@@ -147,11 +147,9 @@ def agg_repayment_health(spark: SparkSession) -> None:
         logger.error("repayment_health failed: %s", e)
 
 
-def agg_customer_credit_profile(spark: SparkSession) -> None:
+def agg_customer_credit_profile(customers: DataFrame, accounts: DataFrame) -> None:
     try:
-        customers = spark.table("nessie.silver.customers")
-        accounts  = spark.table("nessie.silver.loan_accounts")
-        if customers.count() == 0:
+        if customers.rdd.isEmpty():
             logger.info("silver.customers empty — skipping customer_credit_profile")
             return
 
@@ -187,13 +185,12 @@ def agg_customer_credit_profile(spark: SparkSession) -> None:
         logger.error("customer_credit_profile failed: %s", e)
 
 
-def agg_monthly_disbursements(spark: SparkSession) -> None:
+def agg_monthly_disbursements(accounts: DataFrame) -> None:
     try:
-        df = spark.table("nessie.silver.loan_accounts")
-        if df.count() == 0:
+        if accounts.rdd.isEmpty():
             logger.info("silver.loan_accounts empty — skipping monthly_disbursements")
             return
-        result = df.withColumn(
+        result = accounts.withColumn(
             "month", F.date_format("disbursed_at", "yyyy-MM")
         ).groupBy("month", "loan_type").agg(
             F.count("*").alias("disbursement_count"),
@@ -208,10 +205,51 @@ def agg_monthly_disbursements(spark: SparkSession) -> None:
 
 def run(spark: SparkSession) -> None:
     logger.info("--- Silver → Gold ---")
-    agg_portfolio_summary(spark)
-    agg_branch_performance(spark)
-    agg_application_funnel(spark)
-    agg_repayment_health(spark)
-    agg_customer_credit_profile(spark)
-    agg_monthly_disbursements(spark)
+
+    # ── Load & cache Silver DataFrames once with column pruning ────────────
+    # Each DF is cached so repeated actions (count, write) don’t re-scan Parquet.
+    # Column pruning pushes down to the Parquet reader — unneeded columns are
+    # never read from disk.
+    accounts = (
+        spark.table("nessie.silver.loan_accounts")
+        .select("account_id", "branch_id", "customer_id", "loan_type",
+                "principal_amount", "outstanding_balance", "total_paid",
+                "status", "interest_rate", "disbursed_at")
+        .cache()
+    )
+    apps = (
+        spark.table("nessie.silver.loan_applications")
+        .select("application_id", "branch_id", "branch_name",
+                "customer_id", "loan_type", "amount_requested", "status")
+        .cache()
+    )
+    customers = (
+        spark.table("nessie.silver.customers")
+        .select("customer_id", "credit_score", "annual_income", "branch_id")
+        .cache()
+    )
+    repayments = (
+        spark.table("nessie.silver.emi_repayments")
+        .select("repayment_id", "loan_type", "status",
+                "penalty_amount", "days_overdue")
+        .cache()
+    )
+    # Branches is tiny (~10 rows) — broadcast eliminates shuffle in all joins
+    branches = F.broadcast(
+        spark.table("nessie.silver.branches")
+        .select("branch_id", "branch_name", "city", "region")
+    )
+
+    # ── Run aggregations ───────────────────────────────────────────
+    agg_portfolio_summary(accounts)
+    agg_branch_performance(apps, accounts, branches)
+    agg_application_funnel(apps)
+    agg_repayment_health(repayments)
+    agg_customer_credit_profile(customers, accounts)
+    agg_monthly_disbursements(accounts)
+
+    # ── Release cached memory ───────────────────────────────────────
+    for df in [accounts, apps, customers, repayments]:
+        df.unpersist()
+
     logger.info("--- Silver → Gold complete ---")
