@@ -404,6 +404,11 @@ services:
       - "8040:8040"    # BE HTTP
     volumes:
       - starrocks_data:/data/deploy
+    environment:
+      # AWS SDK credential chain reads these so StarRocks BE can access MinIO
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-admin}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio_secret_2025}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8030/api/health || exit 1"]
       interval: 30s
@@ -419,24 +424,23 @@ services:
       - lakehouse
 
   # ─── StarRocks Init (one-shot: create external catalog + sr_analytics DB) ───
-  # Retries the MySQL port until StarRocks FE is fully ready, then executes
-  # init.sql. Runs exactly once per 'docker-compose up'. Safe to re-run.
+  # Uses the same StarRocks image so the mysql client is 100% protocol-compatible.
+  # Overrides entrypoint so the container runs our init script instead of StarRocks.
   starrocks-init:
-    image: mysql:8.0
+    image: starrocks/allin1-ubi:3.3-latest
     container_name: starrocks-init
-    volumes:
-      - ./services/starrocks/init.sql:/etc/starrocks/init.sql:ro
-    command: >
-      bash -c "
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
         echo 'Waiting for StarRocks MySQL port...';
-        until mysql -h starrocks -P 9030 -u root --connect-timeout=5
-              -e 'SELECT 1' >/dev/null 2>&1; do
+        until mysql -h starrocks -P 9030 -u root --connect-timeout=5 -e 'SELECT 1' >/dev/null 2>&1; do
           sleep 5;
         done;
         echo 'StarRocks ready -- applying init.sql';
         mysql -h starrocks -P 9030 -u root < /etc/starrocks/init.sql;
         echo 'StarRocks init complete';
-      "
+    volumes:
+      - ./services/starrocks/init.sql:/etc/starrocks/init.sql:ro
     depends_on:
       starrocks:
         condition: service_healthy
@@ -444,42 +448,46 @@ services:
     networks:
       - lakehouse
 
-  # ─── Superset Init (One-shot: create admin user & init DB schema) ────────────
+  # ─── Superset Init (One-shot: DB migration + admin user creation) ────────────
+  # Intentionally decoupled from StarRocks — Superset metadata DB is independent.
+  # StarRocks is connected later via the UI (Settings ➔ Database Connections).
   superset-init:
-    image: apache/superset:4.0.1
+    build:
+      context: ./services/superset
+      dockerfile: Dockerfile
     container_name: superset-init
     command: >
       bash -c "
         superset db upgrade &&
-        superset fab create-admin \
-          --username ${SUPERSET_ADMIN_USER:-admin} \
-          --firstname Admin \
-          --lastname User \
-          --email admin@datalake.local \
-          --password ${SUPERSET_ADMIN_PASSWORD:-admin} &&
-        superset init
+        superset fab create-admin --username ${SUPERSET_ADMIN_USER:-admin} --firstname Admin --lastname User --email admin@datalake.local --password ${SUPERSET_ADMIN_PASSWORD:-admin} 2>/dev/null || true &&
+        superset init &&
+        echo 'Superset init complete'
       "
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datalake_superset_secret_key_2025_secure_key!}
+      SUPERSET_CONFIG_PATH: /app/superset_home/superset_config.py
     volumes:
       - superset_home:/app/superset_home
-    depends_on:
-      starrocks-init:
-        condition: service_completed_successfully
+      - ./services/superset/superset_config.py:/app/superset_home/superset_config.py:ro
     restart: "no"
     networks:
       - lakehouse
 
-  # ─── Apache Superset (BI & Dynamic Query UI) ────────────────────────────────
+  # ─── Apache Superset (BI & Dynamic Query UI) ─────────────────────────────────
+  # Waits for superset-init to finish DB migration before starting the web server.
   superset:
-    image: apache/superset:4.0.1
+    build:
+      context: ./services/superset
+      dockerfile: Dockerfile
     container_name: superset
     environment:
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datalake_superset_secret_key_2025_secure_key!}
+      SUPERSET_CONFIG_PATH: /app/superset_home/superset_config.py
     ports:
       - "${SUPERSET_PORT:-8088}:8088"
     volumes:
       - superset_home:/app/superset_home
+      - ./services/superset/superset_config.py:/app/superset_home/superset_config.py:ro
     depends_on:
       superset-init:
         condition: service_completed_successfully
