@@ -19,6 +19,7 @@ from pyspark.sql import SparkSession
 from init_tables import init_tables
 from bronze_to_silver import run as bronze_to_silver
 from silver_to_gold import run as silver_to_gold
+from compact_tables import run as compact_tables
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,8 +28,9 @@ logging.basicConfig(
 logger = logging.getLogger("run_pipeline")
 
 # ── Config ────────────────────────────────────────────────────────────────────
-POLL_INTERVAL    = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "10"))   # how often to check snapshots
-ETL_MAX_IDLE     = int(os.getenv("ETL_MAX_IDLE_SECONDS", "300"))       # force-run even if no new data
+POLL_INTERVAL         = int(os.getenv("ETL_POLL_INTERVAL_SECONDS", "10"))    # how often to check snapshots
+ETL_MAX_IDLE          = int(os.getenv("ETL_MAX_IDLE_SECONDS", "300"))        # force-run even if no new data
+COMPACTION_INTERVAL   = int(os.getenv("COMPACTION_INTERVAL_HOURS", "24")) * 3600  # compaction cadence
 
 BRONZE_TABLES = [
     "nessie.bronze.cdc_branches",
@@ -122,15 +124,16 @@ def main() -> None:
     logger.info("Initializing schema ...")
     init_tables(spark)
 
-    last_fingerprint: dict = {}
-    last_etl_time: float = 0.0
+    last_fingerprint: dict    = {}
+    last_etl_time: float      = 0.0
+    last_compaction_time: float = 0.0   # 0 → compaction runs on first cycle
     cycle = 0
 
     while True:
         now = time.monotonic()
         current_fingerprint = get_snapshot_fingerprint(spark)
 
-        new_data   = has_new_data(last_fingerprint, current_fingerprint)
+        new_data      = has_new_data(last_fingerprint, current_fingerprint)
         idle_too_long = (now - last_etl_time) >= ETL_MAX_IDLE
 
         if new_data or idle_too_long:
@@ -144,6 +147,14 @@ def main() -> None:
         else:
             remaining = int(ETL_MAX_IDLE - (now - last_etl_time))
             logger.debug("No new data. Next forced run in ~%ds. Polling again in %ds.", remaining, POLL_INTERVAL)
+
+        # ── Compaction: runs every COMPACTION_INTERVAL_HOURS ──────────────────
+        if (time.monotonic() - last_compaction_time) >= COMPACTION_INTERVAL:
+            try:
+                compact_tables(spark)
+            except Exception as exc:
+                logger.error("Compaction cycle failed: %s", exc)
+            last_compaction_time = time.monotonic()
 
         time.sleep(POLL_INTERVAL)
 
