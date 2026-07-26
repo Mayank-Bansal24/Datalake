@@ -45,7 +45,9 @@ python scripts/seed_data.py
 
 # 5. Access services
 #   FastAPI:       http://localhost:8000
-#   Streamlit:     http://localhost:8501
+#   Next.js UI:    http://localhost:3000
+#   Superset BI:   http://localhost:8088  (admin / admin)
+#   StarRocks:     localhost:9030         (user: root, no pass)
 #   Spark UI:      http://localhost:8080
 #   MinIO Console: http://localhost:9001  (admin / minio_secret_2025)
 #   Kafka Connect: http://localhost:8083/connectors

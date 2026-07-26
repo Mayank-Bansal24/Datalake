@@ -444,13 +444,56 @@ services:
     networks:
       - lakehouse
 
+  # ─── Apache Superset (BI & Dynamic Query UI) ────────────────────────────────
+  superset:
+    image: apache/superset:4.0.1
+    container_name: superset
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datalake_superset_secret_key_2025_secure_key!}
+    ports:
+      - "${SUPERSET_PORT:-8088}:8088"
+    volumes:
+      - superset_home:/app/superset_home
+    depends_on:
+      starrocks-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse
+
+  # ─── Superset Init (One-shot: create admin user & init DB schema) ────────────
+  superset-init:
+    image: apache/superset:4.0.1
+    container_name: superset-init
+    command: >
+      bash -c "
+        superset db upgrade &&
+        superset fab create-admin \
+          --username ${SUPERSET_ADMIN_USER:-admin} \
+          --firstname Admin \
+          --lastname User \
+          --email admin@datalake.local \
+          --password ${SUPERSET_ADMIN_PASSWORD:-admin} &&
+        superset init
+      "
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-datalake_superset_secret_key_2025_secure_key!}
+    volumes:
+      - superset_home:/app/superset_home
+    depends_on:
+      - superset
+    restart: "no"
+    networks:
+      - lakehouse
+
 volumes:
   pgapp_data:
   pgnessie_data:
   kafka_data:
   minio_data:
   starrocks_data:
+  superset_home:
 
 networks:
   lakehouse:
     driver: bridge
+
