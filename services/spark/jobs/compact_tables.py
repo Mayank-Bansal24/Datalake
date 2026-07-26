@@ -15,6 +15,7 @@ All behaviour is controlled exclusively via environment variables.
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from typing import List, Optional
 
 from pyspark.sql import SparkSession
 
@@ -132,7 +133,7 @@ def compact_table(spark: SparkSession, table: str) -> None:
         _expire_snapshots(spark, table)
 
 
-def run(spark: SparkSession, tables: list | None = None) -> None:
+def run(spark: SparkSession, tables: Optional[List[str]] = None) -> None:
     """
     Run maintenance on all (or a specific subset of) Iceberg tables.
 
