@@ -7,17 +7,14 @@ The whole platform runs from one Docker Compose file.
 ## How it works
 
 ```mermaid
-flowchart LR
-  UI[Next.js forms] --> API[FastAPI]
-  API --> PG[(PostgreSQL)]
-  PG -- write-ahead log --> DBZ[Debezium]
-  DBZ --> K[Kafka]
+flowchart TB
+  UI[Next.js forms] --> API[FastAPI] --> PG[(PostgreSQL)]
+  PG -- write-ahead log --> DBZ[Debezium] --> K[Kafka]
   K -- Spark Structured Streaming --> B[(Bronze)]
   B -- Spark ETL --> S[(Silver)]
   S -- Spark ETL --> G[(Gold)]
+  S --> SR[StarRocks] --> SS[Superset]
   G --> API2[FastAPI] --> D[Next.js dashboard]
-  S --> SR[StarRocks]
-  SR --> SS[Superset]
 ```
 
 Bronze, Silver and Gold are Iceberg tables stored in MinIO, with Nessie as the catalog.
