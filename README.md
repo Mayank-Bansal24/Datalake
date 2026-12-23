@@ -1,63 +1,81 @@
 # Loan Services Data Lake
 
-Real-time CDC pipeline that syncs an RDBMS to a Lakehouse using Debezium, Kafka, Apache Iceberg, and PySpark.
+A change data capture lakehouse for a loan business. A web app writes to PostgreSQL, and every change flows through Kafka and Spark into Apache Iceberg tables, ready for dashboards and ad-hoc SQL. The app never writes to the lake itself.
 
-## Architecture
+The whole platform runs from one Docker Compose file.
 
+## How it works
+
+```mermaid
+flowchart LR
+  UI[Next.js forms] --> API[FastAPI]
+  API --> PG[(PostgreSQL)]
+  PG -- write-ahead log --> DBZ[Debezium]
+  DBZ --> K[Kafka]
+  K -- Spark Structured Streaming --> B[(Bronze)]
+  B -- Spark ETL --> S[(Silver)]
+  S -- Spark ETL --> G[(Gold)]
+  G --> API2[FastAPI] --> D[Next.js dashboard]
+  S --> SR[StarRocks]
+  SR --> SS[Superset]
 ```
-FastAPI (Loan Forms) → PostgreSQL (WAL) → Debezium → Kafka → PySpark Streaming → Iceberg Bronze
-                                                                                        ↓
-                                                                             Spark Batch ETL (30s)
-                                                                                    ↓       ↓
-                                                                                 Silver    Gold → Streamlit
-```
 
-## Stack
+Bronze, Silver and Gold are Iceberg tables stored in MinIO, with Nessie as the catalog.
 
-| Layer | Technology |
-|---|---|
-| Ingestion | FastAPI + SQLAlchemy → PostgreSQL |
-| CDC | Debezium PostgreSQL Connector |
-| Messaging | Kafka (KRaft, no Zookeeper) |
-| Storage | MinIO (S3-compatible) |
-| Catalog | Apache Nessie (Iceberg REST) |
-| Processing | PySpark Structured Streaming + Batch ETL |
-| Table Format | Apache Iceberg (Bronze / Silver / Gold) |
-| Dashboard | Streamlit + Plotly |
+## Design decisions
 
-## Quick Start
+- **ETL runs only when there is new data.** The pipeline watches Iceberg snapshot IDs on the Bronze tables and stores the last one it processed, so each run reads only the files added since then.
+- **Deletes carry through.** A row deleted in PostgreSQL is also removed from Silver.
+- **Upserts use `MERGE INTO`.** Events for the same key are deduplicated first, so the latest change wins.
+- **Gold is skipped when Silver hasn't changed.**
+- **Tables maintain themselves.** A daily job compacts small files and expires old snapshots.
+- **StarRocks reads Iceberg directly** through an external catalog, so nothing is copied for ad-hoc queries.
+
+## Run it
+
+You need Docker with Compose.
 
 ```bash
-# 1. Clone and configure environment
 git clone https://github.com/Mayank-Bansal24/Datalake.git
 cd Datalake
-cp .env.example .env          # edit credentials if needed
-
-# 2. Start all 15 services
-docker-compose up -d
-
-# 3. Wait ~2-3 minutes for startup, then check
-docker-compose ps
-
-# 4. Seed realistic loan data (triggers CDC pipeline)
-pip install requests
-python scripts/seed_data.py
-
-# 5. Access services
-#   FastAPI:       http://localhost:8000
-#   Next.js UI:    http://localhost:3000
-#   Superset BI:   http://localhost:8088  (admin / admin)
-#   StarRocks:     localhost:9030         (user: root, no pass)
-#   Spark UI:      http://localhost:8080
-#   MinIO Console: http://localhost:9001  (admin / minio_secret_2025)
-#   Kafka Connect: http://localhost:8083/connectors
-#   Nessie API:    http://localhost:19120/api/v2/trees
+cp .env.example .env
 ```
 
-## Domain Model
+StarRocks signs in to MinIO with the login written in `services/starrocks/init.sql`, so the two must match. In `.env`, set `MINIO_ROOT_USER` and `AWS_ACCESS_KEY_ID` to its `access_key`, and `MINIO_ROOT_PASSWORD` and `AWS_SECRET_ACCESS_KEY` to its `secret_key`. Then start everything:
 
-**Branches → Customers / Officers → Loan Applications → Loan Accounts → EMI Repayments**
+```bash
+docker compose up -d
+```
 
-Loan lifecycle: `applied → under_review → approved/rejected → active → closed/defaulted`
+Sample loan data is loaded automatically by the `seed-data` container. By default the ETL checks for new data every 15 minutes. To see results sooner, lower `ETL_POLL_INTERVAL_SECONDS` in `.env` before starting.
 
-EMI statuses: `on_time | late | defaulted | prepaid`
+| Service | Address |
+|---|---|
+| App and dashboard | http://localhost:3000 |
+| API | http://localhost:8000 |
+| Superset | http://localhost:8088 |
+| MinIO console | http://localhost:9001 |
+| Kafka Connect | http://localhost:8083/connectors |
+| StarRocks (MySQL protocol) | localhost:9030 |
+
+The default logins in `.env.example` are for local use only. Change them before running this anywhere else.
+
+## Data model
+
+Branches, customers, loan officers, loan applications, loan accounts and EMI repayments. Applications carry a status such as applied, under review, approved, rejected or disbursed.
+
+## Project layout
+
+| Folder | What's in it |
+|---|---|
+| `services/connect` | Debezium connector setup |
+| `services/spark/jobs` | Streaming ingest, ETL, watermarks and compaction |
+| `services/fastapi` | API and Iceberg reader |
+| `services/frontend` | Next.js forms and dashboard |
+| `services/starrocks` | External catalog and example queries |
+| `k8s` | Kubernetes manifests |
+
+## Limits
+
+- Built to run on one machine, for learning and demonstration.
+- There are no automated tests yet.

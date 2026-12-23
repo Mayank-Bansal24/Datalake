@@ -37,3 +37,7 @@ logs/
 # Distribution
 *.tar.gz
 *.whl
+
+# Local settings
+.env
+.env.local
